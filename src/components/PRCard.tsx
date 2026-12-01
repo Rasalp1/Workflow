@@ -58,6 +58,78 @@ const FALLBACK_ADDRESS_LATEST_RULE: LogicalGateRule = {
   promptTemplate: `Address review feedback on PR #{pr_number} ({pr_title}) based ONLY on the recentmost comment by @{last_comment_author}:\n\n"{last_comment_body}"\n\nFocus specifically and solely on addressing the issues and feedback raised in this most recent comment, without getting distracted by previous conversation history. Check the issues raised against the code. Fix the issues if they're real- but don’t trust the reviewer blindly. Check if the issues exist in the code. If they do NOT, or if it’s a design decision- Don’t be afraid to push back. If you DO decide to address the issues, do it very thoroughly and with great effort and detail. Before you start implementing, think of the best fix really hard. Is it the optimal way to do it? Once you’re done, push the changes to the branch and post a clear comment to the PR explaining what you did and why.`,
 };
 
+const FALLBACK_CODE_REVIEW_RULE: LogicalGateRule = {
+  id: "code-review",
+  name: "Review",
+  description: "PR owned by someone else with no comments yet.",
+  enabled: true,
+  buttonLabel: "Review",
+  buttonIcon: "Eye",
+  buttonColor: "emerald",
+  actionType: "spawn_agent",
+  conditions: {
+    prOwnedByNonCurrentUser: true,
+    hasNoComments: true,
+  },
+  promptTemplate: `Perform extensive and deep code review on this branch against branch {base_branch}. Consider all aspects. 
+ ## Role
+
+You're a senior software engineer conducting a thorough code review. Provide constructive, actionable feedback.
+
+## Review Areas
+
+Analyze the selected code for:
+
+1. **Security Issues**
+   - Input validation and sanitization
+   - Authentication and authorization
+   - Data exposure risks
+   - Injection vulnerabilities
+
+2. **Performance & Efficiency**
+   - Algorithm complexity
+   - Memory usage patterns
+   - Database query optimization
+   - Unnecessary computations
+
+3. **Code Quality**
+   - Readability and maintainability
+   - Proper naming conventions
+   - Function/class size and responsibility
+   - Code duplication
+
+4. **Architecture & Design**
+   - Design pattern usage
+   - Separation of concerns
+   - Dependency management
+   - Error handling strategy
+
+5. **Testing & Documentation**
+   - Test coverage and quality
+   - Documentation completeness
+   - Comment clarity and necessity
+
+## Output Format
+
+Provide feedback as:
+
+**[Critical Issues]** - Must fix before merge
+**[Suggestions]** - Improvements to consider
+**[Good Practices]** - What's done well
+
+For each issue:
+- Specific line references
+- Clear explanation of the problem
+- Suggested solution with code example
+- Rationale for the change
+
+## Publish Review Comment
+
+When you have completed your review, post your findings as a comment on PR #{pr_number}. Ensure you use the correct review comment type:
+- Request changes if changes or fixes are needed before merging.
+- Approve otherwise if the pull request looks good and is ready to merge.`,
+};
+
 const FALLBACK_REVIEW_LATEST_RULE: LogicalGateRule = {
   id: "review-latest-comment",
   name: "Review Recent Comment",
@@ -185,6 +257,8 @@ export const PRCard: React.FC<PRCardProps> = React.memo(function PRCard({
     hasPassedAddressIssues,
     addressLatestGate,
     hasPassedAddressLatest,
+    codeReviewGate,
+    hasPassedCodeReview,
     reviewWithContextGate,
     hasPassedReviewWithContext,
     reviewLatestGate,
@@ -217,6 +291,9 @@ export const PRCard: React.FC<PRCardProps> = React.memo(function PRCard({
         byId.get("address-latest-comment") ||
         fallbackGate(FALLBACK_ADDRESS_LATEST_RULE),
       hasPassedAddressLatest: passedIds.has("address-latest-comment"),
+      codeReviewGate:
+        byId.get("code-review") || fallbackGate(FALLBACK_CODE_REVIEW_RULE),
+      hasPassedCodeReview: passedIds.has("code-review"),
       reviewWithContextGate: byId.get("review-with-context"),
       hasPassedReviewWithContext: passedIds.has("review-with-context"),
       reviewLatestGate:
@@ -243,6 +320,46 @@ export const PRCard: React.FC<PRCardProps> = React.memo(function PRCard({
     : evaluatedGates.some(
       (g) => g.rule.conditions?.prOwnedByCurrentUser && g.passed,
     );
+
+  const showFallbackReviewWithContext = Boolean(
+    !hasPassedReviewWithContext &&
+      reviewWithContextGate &&
+      reviewWithContextGate.rule.enabled !== false &&
+      !pr.is_draft &&
+      !isOwner &&
+      hasComments,
+  );
+  const showFallbackReviewLatest = Boolean(
+    !hasPassedReviewLatest &&
+      reviewLatestGate &&
+      reviewLatestGate.rule.enabled !== false &&
+      !pr.is_draft &&
+      !isOwner &&
+      hasComments,
+  );
+  const showFallbackOpenCodeReview = Boolean(
+    !hasPassedOpenCodeReview &&
+      openCodeReviewGate &&
+      openCodeReviewGate.rule.enabled !== false &&
+      !pr.is_draft &&
+      !isOwner,
+  );
+  const showFallbackReviewLight = Boolean(
+    !hasPassedReviewLight &&
+      reviewLightGate &&
+      reviewLightGate.rule.enabled !== false &&
+      !pr.is_draft &&
+      !isOwner,
+  );
+  const isShowingOtherReviewButton =
+    hasPassedReviewWithContext ||
+    showFallbackReviewWithContext ||
+    hasPassedReviewLatest ||
+    showFallbackReviewLatest ||
+    hasPassedOpenCodeReview ||
+    showFallbackOpenCodeReview ||
+    hasPassedReviewLight ||
+    showFallbackReviewLight;
 
   const [showAllComments, setShowAllComments] = useState(false);
   const hiddenCommentCount = Math.max(
@@ -857,12 +974,27 @@ export const PRCard: React.FC<PRCardProps> = React.memo(function PRCard({
               </button>
             )}
 
-          {!hasPassedReviewWithContext &&
-            reviewWithContextGate &&
-            reviewWithContextGate.rule.enabled !== false &&
-            !pr.is_draft &&
-            !isOwner &&
-            hasComments && (
+          {!hasPassedCodeReview &&
+            isShowingOtherReviewButton &&
+            codeReviewGate &&
+            codeReviewGate.rule.enabled !== false && (
+              <button
+                onClick={() => onTriggerGate(prWithGates, codeReviewGate)}
+                className="gate-button gate-button--emerald"
+                title="Perform extensive and deep code review on this pull request"
+              >
+                <Eye className="w-3.5 h-3.5 text-emerald-600" />
+                <span>{codeReviewGate.rule.buttonLabel || "Review"}</span>
+                {(codeReviewGate.rule.actionType === "spawn_agent" ||
+                  !codeReviewGate.rule.actionType) && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-black/8 text-gray-600 font-mono">
+                      {codeReviewGate.targetAgent}
+                    </span>
+                  )}
+              </button>
+            )}
+
+          {showFallbackReviewWithContext && reviewWithContextGate && (
               <button
                 onClick={() =>
                   onTriggerGate(prWithGates, reviewWithContextGate)
@@ -884,12 +1016,7 @@ export const PRCard: React.FC<PRCardProps> = React.memo(function PRCard({
               </button>
             )}
 
-          {!hasPassedReviewLatest &&
-            reviewLatestGate &&
-            reviewLatestGate.rule.enabled !== false &&
-            !pr.is_draft &&
-            !isOwner &&
-            hasComments && (
+          {showFallbackReviewLatest && (
               <button
                 onClick={() => onTriggerGate(prWithGates, reviewLatestGate)}
                 className="gate-button gate-button--emerald"
@@ -908,11 +1035,7 @@ export const PRCard: React.FC<PRCardProps> = React.memo(function PRCard({
               </button>
             )}
 
-          {!hasPassedOpenCodeReview &&
-            openCodeReviewGate &&
-            openCodeReviewGate.rule.enabled !== false &&
-            !pr.is_draft &&
-            !isOwner && (
+          {showFallbackOpenCodeReview && openCodeReviewGate && (
               <button
                 onClick={() => onTriggerGate(prWithGates, openCodeReviewGate)}
                 className="gate-button gate-button--indigo"
@@ -928,11 +1051,7 @@ export const PRCard: React.FC<PRCardProps> = React.memo(function PRCard({
               </button>
             )}
 
-          {!hasPassedReviewLight &&
-            reviewLightGate &&
-            reviewLightGate.rule.enabled !== false &&
-            !pr.is_draft &&
-            !isOwner && (
+          {showFallbackReviewLight && (
               <button
                 onClick={() => onTriggerGate(prWithGates, reviewLightGate)}
                 className="gate-button gate-button--emerald"

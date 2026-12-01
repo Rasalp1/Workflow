@@ -65,6 +65,9 @@ function SettingsForm({
   const [directAgentSpawn, setDirectAgentSpawn] = useState(
     !!config.directAgentSpawn,
   );
+  const [useArlandaTerminal, setUseArlandaTerminal] = useState(
+    config.terminalTarget === "arlanda",
+  );
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const repos = [
@@ -105,6 +108,7 @@ function SettingsForm({
         repoPaths: cleanedRepoPaths,
         defaultAgent,
         directAgentSpawn,
+        terminalTarget: useArlandaTerminal ? "arlanda" : "antigravity",
       });
       onClose();
     } catch (err) {
@@ -254,6 +258,24 @@ function SettingsForm({
             role="switch"
             checked={directAgentSpawn}
             onChange={(event) => setDirectAgentSpawn(event.target.checked)}
+            disabled={isSaving}
+          />
+        </label>
+        <label className="launch-setting" data-enabled={useArlandaTerminal}>
+          <span>
+            <strong>Open terminals in Arlanda</strong>
+            <small>
+              {useArlandaTerminal
+                ? "All codebases open terminals in Arlanda instead of Antigravity IDE."
+                : "Terminals open in the matching Antigravity IDE window."}
+            </small>
+          </span>
+          <input
+            className="ui-switch"
+            type="checkbox"
+            role="switch"
+            checked={useArlandaTerminal}
+            onChange={(event) => setUseArlandaTerminal(event.target.checked)}
             disabled={isSaving}
           />
         </label>

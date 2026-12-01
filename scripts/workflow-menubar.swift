@@ -32,6 +32,7 @@ struct PullRequestItem: Decodable {
 struct GateRule: Decodable {
     let id: String?
     let name: String?
+    let enabled: Bool?
     let buttonLabel: String?
     let buttonIcon: String?
     let buttonColor: String?
@@ -1094,6 +1095,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                let id = gate.rule?.id, !addedIds.contains(id) {
                 result.append(gate)
                 addedIds.insert(id)
+            }
+        }
+        
+        // Ensure the regular "Review" gate is also shown whenever any other review gate is shown
+        let otherReviewIds: Set<String> = ["review-with-context", "review-latest-comment", "opencode-review", "review-light"]
+        if !addedIds.contains("code-review") && !addedIds.isDisjoint(with: otherReviewIds) {
+            if let gate = gates.first(where: { $0.rule?.id == "code-review" && $0.rule?.enabled != false }) {
+                result.append(gate)
+                addedIds.insert("code-review")
             }
         }
         

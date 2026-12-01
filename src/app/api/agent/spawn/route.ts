@@ -61,6 +61,7 @@ export async function POST(request: Request) {
       baseBranch,
       agent: targetAgent,
       prompt: resolvedPrompt,
+      terminalTarget: config.terminalTarget,
     });
 
     if (!result.success) {

@@ -1,8 +1,21 @@
 import { existsSync, statSync } from 'fs';
 import path from 'path';
-import type { AgentType } from '../types/index.ts';
+import type { AgentType, TerminalTarget } from '../types/index.ts';
 
 const VALID_AGENT_TYPES: readonly AgentType[] = ['codex', 'claude', 'agy', 'ocr'];
+const VALID_TERMINAL_TARGETS: readonly TerminalTarget[] = ['antigravity', 'arlanda'];
+
+/**
+ * Validates that a value is a known terminal target.
+ */
+export function validateTerminalTarget(target: unknown): TerminalTarget {
+  if (typeof target === 'string' && (VALID_TERMINAL_TARGETS as readonly string[]).includes(target)) {
+    return target as TerminalTarget;
+  }
+  throw new Error(
+    `Invalid terminal target "${String(target)}". Must be one of: ${VALID_TERMINAL_TARGETS.join(', ')}.`
+  );
+}
 
 /**
  * Validates that a value is a known agent type before it can reach a shell command.

@@ -278,6 +278,7 @@ export async function loadConfig(): Promise<AppConfig> {
     monitoredRepos: envRepos,
     repoPaths: envPaths,
     directAgentSpawn: false,
+    terminalTarget: 'antigravity',
   };
 
   if (existsSync(CONFIG_FILE)) {

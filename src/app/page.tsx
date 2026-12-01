@@ -616,7 +616,9 @@ export default function Dashboard() {
         }
       } else {
         try {
-          setActionBanner({ type: 'info', message: `Launching ${resolvedGateResult.targetAgent} agent in Antigravity IDE...` });
+          const terminalAppLabel =
+            configRef.current?.terminalTarget === 'arlanda' ? 'Arlanda' : 'Antigravity IDE';
+          setActionBanner({ type: 'info', message: `Launching ${resolvedGateResult.targetAgent} agent in ${terminalAppLabel}...` });
           await handleConfirmSpawn({
             repoFullName: prWithGates.pr.repo_full_name,
             localPath: prWithGates.pr.local_path || '',
@@ -628,7 +630,7 @@ export default function Dashboard() {
           });
           setActionBanner({
             type: 'success',
-            message: `Launched ${resolvedGateResult.targetAgent} agent in Antigravity IDE terminal for branch "${prWithGates.pr.head.ref}"!`,
+            message: `Launched ${resolvedGateResult.targetAgent} agent in ${terminalAppLabel} terminal for branch "${prWithGates.pr.head.ref}"!`,
           });
           setTimeout(() => setActionBanner(null), 6000);
         } catch (err: unknown) {
@@ -677,9 +679,12 @@ export default function Dashboard() {
         configRef.current?.defaultAgent ||
         'codex';
 
+      const terminalAppLabel =
+        configRef.current?.terminalTarget === 'arlanda' ? 'Arlanda' : 'Antigravity IDE';
+
       setActionBanner({
         type: 'info',
-        message: `Opening Git worktree for branch "${prWithGates.pr.head.ref}" with ${preferredAgent} in Antigravity IDE...`,
+        message: `Opening Git worktree for branch "${prWithGates.pr.head.ref}" with ${preferredAgent} in ${terminalAppLabel}...`,
       });
 
       const res = await fetch('/api/worktree/spawn', {
@@ -736,9 +741,11 @@ export default function Dashboard() {
         throw new Error(data.error || 'Failed to close worktrees');
       }
       setIsCloseWorktreesModalOpen(false);
+      const terminalAppLabel =
+        configRef.current?.terminalTarget === 'arlanda' ? 'Arlanda' : 'Antigravity IDE';
       setActionBanner({
         type: 'success',
-        message: 'Opened Antigravity IDE terminal and executed commands to close all worktrees!',
+        message: `Opened ${terminalAppLabel} terminal and executed commands to close all worktrees!`,
       });
       setTimeout(() => setActionBanner(null), 6000);
     } catch (err: unknown) {

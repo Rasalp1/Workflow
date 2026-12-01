@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { loadConfig, saveConfig } from '@/lib/storage';
-import { validateAgentType, validateLocalPath, validateOrigin } from '@/lib/security';
+import { validateAgentType, validateLocalPath, validateOrigin, validateTerminalTarget } from '@/lib/security';
 import { clearGitHubCache } from '@/lib/github';
 
 export async function GET() {
@@ -56,6 +56,10 @@ export async function POST(request: Request) {
 
     if (newConfig.defaultAgent !== undefined) {
       validateAgentType(newConfig.defaultAgent);
+    }
+
+    if (newConfig.terminalTarget !== undefined) {
+      validateTerminalTarget(newConfig.terminalTarget);
     }
 
     const currentConfig = await loadConfig();

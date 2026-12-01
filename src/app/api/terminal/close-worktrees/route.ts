@@ -43,6 +43,7 @@ export async function POST(request: Request) {
     const result = await closeAllWorktreesInTerminal({
       targetRepoPath: targetPath,
       repoPaths: allRepoPaths,
+      terminalTarget: config.terminalTarget,
     });
 
     if (!result.success) {

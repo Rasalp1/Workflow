@@ -1,19 +1,40 @@
 import { exec, execFile } from 'child_process';
+import { createConnection } from 'net';
 import { promisify } from 'util';
 import { writeFile, unlink, rm } from 'fs/promises';
 import { existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import type { AgentType } from '../types/index.ts';
+import type { AgentType, TerminalTarget } from '../types/index.ts';
 import { escapeAppleScriptString, sanitizeBranchName, validateLocalPath } from './security.ts';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
+export const ARLANDA_APP_PATH = '/Users/rasmusalpsten/Drive C/Projects/Arlanda/dist/Arlanda.app';
+
 type CommandRunner = (command: string) => Promise<unknown>;
+
+export interface ArlandaIPCRequest {
+  command: 'spawn' | 'focus';
+  id?: string;
+  title?: string;
+  cwd?: string;
+  cmd?: string;
+}
+
+export interface ArlandaIPCResponse {
+  ok: boolean;
+  id?: string;
+  error?: string;
+}
 
 export interface TerminalLauncherDependencies {
   runCommand?: CommandRunner;
+  sendArlandaIPC?: (request: ArlandaIPCRequest) => Promise<ArlandaIPCResponse>;
+  launchArlandaApp?: (appPath: string) => Promise<unknown>;
+  arlandaAppPath?: string;
+  sleep?: (ms: number) => Promise<void>;
 }
 
 export interface SpawnAgentOptions {
@@ -22,6 +43,7 @@ export interface SpawnAgentOptions {
   baseBranch?: string;
   agent: AgentType;
   prompt: string;
+  terminalTarget?: TerminalTarget;
 }
 
 export interface SpawnWorktreeOptions {
@@ -29,6 +51,7 @@ export interface SpawnWorktreeOptions {
   branchName: string;
   baseBranch?: string;
   agent?: AgentType;
+  terminalTarget?: TerminalTarget;
 }
 
 /**
@@ -206,6 +229,165 @@ end tell
   }
 }
 
+export function getArlandaSocketPath(): string {
+  const custom = process.env.ARLANDA_SOCKET?.trim();
+  if (custom) return custom;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+  return `/tmp/arlanda-${uid}.sock`;
+}
+
+function sendArlandaIPCRequest(
+  request: ArlandaIPCRequest,
+  socketPath = getArlandaSocketPath()
+): Promise<ArlandaIPCResponse> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ path: socketPath });
+    let buffer = '';
+    let settled = false;
+
+    const finish = (err?: Error, response?: ArlandaIPCResponse) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      if (err) {
+        reject(err);
+      } else if (response) {
+        resolve(response);
+      } else {
+        reject(new Error('Empty response from Arlanda.'));
+      }
+    };
+
+    socket.setTimeout(5000, () => {
+      finish(new Error('Timed out waiting for Arlanda IPC response.'));
+    });
+
+    socket.on('error', (err) => {
+      finish(err);
+    });
+
+    socket.on('connect', () => {
+      socket.write(`${JSON.stringify(request)}\n`);
+    });
+
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const newlineIdx = buffer.indexOf('\n');
+      if (newlineIdx !== -1) {
+        const line = buffer.slice(0, newlineIdx).trim();
+        if (!line) {
+          finish(new Error('Empty response from Arlanda.'));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(line) as ArlandaIPCResponse;
+          finish(undefined, parsed);
+        } catch (parseErr) {
+          finish(parseErr instanceof Error ? parseErr : new Error(String(parseErr)));
+        }
+      }
+    });
+
+    socket.on('end', () => {
+      const line = buffer.trim();
+      if (!line) {
+        finish(new Error('Arlanda closed the connection without responding.'));
+        return;
+      }
+      try {
+        const parsed = JSON.parse(line) as ArlandaIPCResponse;
+        finish(undefined, parsed);
+      } catch (parseErr) {
+        finish(parseErr instanceof Error ? parseErr : new Error(String(parseErr)));
+      }
+    });
+  });
+}
+
+function isArlandaConnectionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = (error as { code?: string }).code;
+  if (code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'EPIPE' || code === 'ECONNRESET') {
+    return true;
+  }
+  const msg = error instanceof Error ? error.message.toLowerCase() : '';
+  return msg.includes('enoent') || msg.includes('econnrefused') || msg.includes('could not connect');
+}
+
+/**
+ * Opens a new terminal tile in Arlanda.app and executes the optional command.
+ * Launches Arlanda.app automatically if it is not currently running.
+ */
+export async function openTerminalInArlanda({
+  cleanRepoPath,
+  targetDir,
+  cliCommand,
+  title,
+}: {
+  cleanRepoPath: string;
+  targetDir: string;
+  cliCommand?: string;
+  title?: string;
+}, dependencies: TerminalLauncherDependencies = {}): Promise<{ id?: string }> {
+  const repoName = cleanRepoPath.split('/').pop() || 'Terminal';
+  const arlandaAppPath = dependencies.arlandaAppPath || process.env.ARLANDA_APP_PATH || ARLANDA_APP_PATH;
+  const sendIPC = dependencies.sendArlandaIPC || ((req: ArlandaIPCRequest) => sendArlandaIPCRequest(req));
+  const launchApp = dependencies.launchArlandaApp || ((appPath: string) => execFileAsync('open', [appPath]));
+  const sleep = dependencies.sleep || ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+
+  const spawnRequest: ArlandaIPCRequest = {
+    command: 'spawn',
+    title: title || repoName,
+    cwd: targetDir,
+    ...(cliCommand ? { cmd: cliCommand } : {}),
+  };
+
+  let response: ArlandaIPCResponse | undefined;
+  try {
+    response = await sendIPC(spawnRequest);
+  } catch (err) {
+    if (!isArlandaConnectionError(err)) {
+      throw err;
+    }
+
+    if (!dependencies.launchArlandaApp && !existsSync(arlandaAppPath)) {
+      throw new Error(`Arlanda app not found at "${arlandaAppPath}".`);
+    }
+
+    await launchApp(arlandaAppPath);
+
+    let lastErr: unknown = err;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      await sleep(200);
+      try {
+        response = await sendIPC(spawnRequest);
+        lastErr = undefined;
+        break;
+      } catch (retryErr) {
+        lastErr = retryErr;
+        if (!isArlandaConnectionError(retryErr)) {
+          throw retryErr;
+        }
+      }
+    }
+
+    if (!response) {
+      const detail = lastErr instanceof Error ? lastErr.message : String(lastErr);
+      throw new Error(`Launched Arlanda at "${arlandaAppPath}" but could not connect to its IPC socket: ${detail}`);
+    }
+  }
+
+  if (!response.ok) {
+    throw new Error(response.error || 'Arlanda failed to spawn terminal.');
+  }
+
+  if (response.id) {
+    await sendIPC({ command: 'focus', id: response.id }).catch(() => {});
+  }
+
+  return { id: response.id };
+}
+
 export async function spawnAgentInTerminal(
   {
     repoPath,
@@ -213,6 +395,7 @@ export async function spawnAgentInTerminal(
     baseBranch,
     agent,
     prompt,
+    terminalTarget = 'antigravity',
   }: SpawnAgentOptions,
   dependencies: TerminalLauncherDependencies = {}
 ): Promise<{ success: boolean; message: string }> {
@@ -309,21 +492,35 @@ fi
     cleanupTimer.unref?.();
 
     const cliCommand = `bash "${runnerScript}"`;
+    const repoName = cleanRepoPath.split('/').pop() || 'Repo';
+    const terminalLabel = terminalTarget === 'arlanda' ? 'Arlanda' : 'Antigravity IDE';
 
-    await openTerminalInAntigravity(
-      {
-        cleanRepoPath,
-        targetDir,
-        cliCommand,
-      },
-      dependencies
-    );
+    if (terminalTarget === 'arlanda') {
+      await openTerminalInArlanda(
+        {
+          cleanRepoPath,
+          targetDir,
+          cliCommand,
+          title: cleanBranch ? `${repoName} · ${cleanBranch}` : `${repoName} (${agent})`,
+        },
+        dependencies
+      );
+    } else {
+      await openTerminalInAntigravity(
+        {
+          cleanRepoPath,
+          targetDir,
+          cliCommand,
+        },
+        dependencies
+      );
+    }
 
     return {
       success: true,
       message: branchName
-        ? `Spawned ${agent} agent in Antigravity IDE terminal in worktree for branch "${branchName}"`
-        : `Spawned ${agent} agent in Antigravity IDE terminal for ${cleanRepoPath}`,
+        ? `Spawned ${agent} agent in ${terminalLabel} terminal in worktree for branch "${branchName}"`
+        : `Spawned ${agent} agent in ${terminalLabel} terminal for ${cleanRepoPath}`,
     };
   } catch (error: unknown) {
     console.error('Failed to spawn agent in terminal:', error);
@@ -341,6 +538,7 @@ export async function spawnWorktreeInAntigravity(
     branchName,
     baseBranch,
     agent = 'codex',
+    terminalTarget = 'antigravity',
   }: SpawnWorktreeOptions,
   dependencies: TerminalLauncherDependencies = {}
 ): Promise<{ success: boolean; message: string; worktreePath: string; agent?: AgentType }> {
@@ -360,23 +558,39 @@ export async function spawnWorktreeInAntigravity(
         : `ocr review --from "${baseRef}" --to HEAD`;
     }
 
-    await openTerminalInAntigravity(
-      {
-        cleanRepoPath,
-        targetDir: worktreePath,
-        cliCommand: `git pull origin "${cleanBranch}" && ${launchCommand}`,
-      },
-      dependencies
-    );
+    const cliCommand = `git pull origin "${cleanBranch}" && ${launchCommand}`;
+    const repoName = cleanRepoPath.split('/').pop() || 'Repo';
+    const terminalLabel = terminalTarget === 'arlanda' ? 'Arlanda' : 'Antigravity IDE';
+
+    if (terminalTarget === 'arlanda') {
+      await openTerminalInArlanda(
+        {
+          cleanRepoPath,
+          targetDir: worktreePath,
+          cliCommand,
+          title: `${repoName} · ${cleanBranch}`,
+        },
+        dependencies
+      );
+    } else {
+      await openTerminalInAntigravity(
+        {
+          cleanRepoPath,
+          targetDir: worktreePath,
+          cliCommand,
+        },
+        dependencies
+      );
+    }
 
     return {
       success: true,
-      message: `Worktree for branch "${cleanBranch}" opened with ${agent} in Antigravity IDE at "${worktreePath}"`,
+      message: `Worktree for branch "${cleanBranch}" opened with ${agent} in ${terminalLabel} at "${worktreePath}"`,
       worktreePath,
       agent,
     };
   } catch (error: unknown) {
-    console.error('Failed to spawn worktree in Antigravity:', error);
+    console.error('Failed to spawn worktree:', error);
     const msg = error instanceof Error ? error.message : String(error);
     return {
       success: false,
@@ -389,16 +603,21 @@ export async function spawnWorktreeInAntigravity(
 export interface CloseAllWorktreesOptions {
   targetRepoPath: string;
   repoPaths: string[];
+  terminalTarget?: TerminalTarget;
 }
 
 /**
- * Opens a terminal tab in the target repo in Antigravity IDE and executes terminal commands directly
- * (non-agentic) to close all worktrees existing in the specified repos.
+ * Removes all worktrees existing in the specified repos and opens a summary notice
+ * in the configured terminal app (Antigravity IDE or Arlanda).
  */
-export async function closeAllWorktreesInTerminal({
-  targetRepoPath,
-  repoPaths,
-}: CloseAllWorktreesOptions): Promise<{ success: boolean; message: string }> {
+export async function closeAllWorktreesInTerminal(
+  {
+    targetRepoPath,
+    repoPaths,
+    terminalTarget = 'antigravity',
+  }: CloseAllWorktreesOptions,
+  dependencies: TerminalLauncherDependencies = {}
+): Promise<{ success: boolean; message: string }> {
   try {
     validateLocalPath(targetRepoPath);
     repoPaths.forEach((p) => validateLocalPath(p));
@@ -439,13 +658,28 @@ export async function closeAllWorktreesInTerminal({
     const cliCommand = `echo "=== Worktree Cleanup Complete: ${totalRemoved} worktree(s) removed across ${cleanRepoPaths.length} repo(s) ==="`;
 
     try {
-      await openTerminalInAntigravity({
-        cleanRepoPath: cleanTarget,
-        targetDir: cleanTarget,
-        cliCommand,
-      });
+      if (terminalTarget === 'arlanda') {
+        await openTerminalInArlanda(
+          {
+            cleanRepoPath: cleanTarget,
+            targetDir: cleanTarget,
+            cliCommand,
+            title: 'Worktree Cleanup',
+          },
+          dependencies
+        );
+      } else {
+        await openTerminalInAntigravity(
+          {
+            cleanRepoPath: cleanTarget,
+            targetDir: cleanTarget,
+            cliCommand,
+          },
+          dependencies
+        );
+      }
     } catch (termErr) {
-      console.warn('Could not open notice in Antigravity terminal:', termErr);
+      console.warn('Could not open notice in terminal:', termErr);
     }
 
     return {

@@ -1,4 +1,5 @@
 export type AgentType = 'codex' | 'claude' | 'agy' | 'ocr';
+export type TerminalTarget = 'antigravity' | 'arlanda';
 
 export interface ActiveAgentInfo {
   agent: AgentType;
@@ -122,6 +123,7 @@ export interface AppConfig {
   monitoredRepos: string[]; // e.g. ["owner/repo1", "owner/repo2"]
   repoPaths: Record<string, string>; // "owner/repo" -> "/Users/..."
   directAgentSpawn?: boolean; // If true, bypass prompt modal and spawn immediately
+  terminalTarget?: TerminalTarget; // Where terminals are opened ('antigravity' | 'arlanda')
   maskedToken?: string;
   hasToken?: boolean;
 }

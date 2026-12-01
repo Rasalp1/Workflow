@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { readFile, unlink } from 'node:fs/promises';
 import { promisify } from 'node:util';
-import { openTerminalInAntigravity, spawnWorktreeInAntigravity, spawnAgentInTerminal } from '../terminalLauncher.ts';
+import {
+  ARLANDA_APP_PATH,
+  openTerminalInAntigravity,
+  openTerminalInArlanda,
+  spawnWorktreeInAntigravity,
+  spawnAgentInTerminal,
+  type ArlandaIPCRequest,
+} from '../terminalLauncher.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -232,6 +239,116 @@ describe('Antigravity integrated terminal launcher', () => {
     const runnerContent = await readFile(runnerScriptPath, 'utf8');
     assert.ok(runnerContent.includes('AGENT="agy"'), 'Runner script should target agy agent');
     assert.ok(runnerContent.includes('exec agy -i "$PROMPT"'), 'Runner script should invoke agy interactively with -i');
+  });
+});
+
+describe('Arlanda terminal launcher', () => {
+  it('spawns and focuses a terminal via IPC when Arlanda is already running', async () => {
+    const requests: ArlandaIPCRequest[] = [];
+    const launchedApps: string[] = [];
+
+    const result = await openTerminalInArlanda(
+      {
+        cleanRepoPath: '/Users/test/Projects/another-repo',
+        targetDir: '/Users/test/Projects/worktrees/feat-x',
+        cliCommand: 'codex "hello"',
+        title: 'another-repo · feat-x',
+      },
+      {
+        sendArlandaIPC: async (req) => {
+          requests.push(req);
+          if (req.command === 'spawn') {
+            return { ok: true, id: 'term-123' };
+          }
+          return { ok: true, id: req.id };
+        },
+        launchArlandaApp: async (appPath) => {
+          launchedApps.push(appPath);
+        },
+      }
+    );
+
+    assert.equal(result.id, 'term-123');
+    assert.equal(launchedApps.length, 0);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0], {
+      command: 'spawn',
+      title: 'another-repo · feat-x',
+      cwd: '/Users/test/Projects/worktrees/feat-x',
+      cmd: 'codex "hello"',
+    });
+    assert.deepEqual(requests[1], {
+      command: 'focus',
+      id: 'term-123',
+    });
+  });
+
+  it('launches Arlanda.app and retries IPC when Arlanda is not yet running', async () => {
+    const requests: ArlandaIPCRequest[] = [];
+    const launchedApps: string[] = [];
+    let spawnAttempts = 0;
+
+    const result = await openTerminalInArlanda(
+      {
+        cleanRepoPath: '/Users/test/Projects/any-codebase',
+        targetDir: '/Users/test/Projects/any-codebase',
+        cliCommand: 'claude',
+      },
+      {
+        sendArlandaIPC: async (req) => {
+          requests.push(req);
+          if (req.command === 'spawn') {
+            spawnAttempts++;
+            if (spawnAttempts <= 2) {
+              const err = new Error('connect ENOENT /tmp/arlanda-501.sock') as Error & { code?: string };
+              err.code = 'ENOENT';
+              throw err;
+            }
+            return { ok: true, id: 'term-boot' };
+          }
+          return { ok: true, id: req.id };
+        },
+        launchArlandaApp: async (appPath) => {
+          launchedApps.push(appPath);
+        },
+        sleep: async () => {},
+      }
+    );
+
+    assert.equal(result.id, 'term-boot');
+    assert.deepEqual(launchedApps, [ARLANDA_APP_PATH]);
+    assert.equal(spawnAttempts, 3);
+    assert.equal(requests[requests.length - 1]?.command, 'focus');
+  });
+
+  it('spawnAgentInTerminal routes to Arlanda when terminalTarget is arlanda', async () => {
+    const requests: ArlandaIPCRequest[] = [];
+    let appleScriptCalled = false;
+
+    const result = await spawnAgentInTerminal(
+      {
+        repoPath: process.cwd(),
+        agent: 'claude',
+        prompt: 'Inspect the diff',
+        terminalTarget: 'arlanda',
+      },
+      {
+        runCommand: async () => {
+          appleScriptCalled = true;
+        },
+        sendArlandaIPC: async (req) => {
+          requests.push(req);
+          return { ok: true, id: 'term-agent' };
+        },
+      }
+    );
+
+    assert.equal(result.success, true);
+    assert.equal(appleScriptCalled, false);
+    assert.ok(result.message.includes('Arlanda'));
+    assert.equal(requests[0]?.command, 'spawn');
+    assert.equal(requests[0]?.cwd, process.cwd());
+    assert.ok(requests[0]?.cmd?.startsWith('bash "'));
   });
 });
 

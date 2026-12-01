@@ -41,6 +41,7 @@ export async function POST(request: Request) {
       branchName,
       baseBranch,
       agent: targetAgent,
+      terminalTarget: config.terminalTarget,
     });
 
     if (!result.success) {
