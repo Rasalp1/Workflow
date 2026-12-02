@@ -1,11 +1,17 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
+import dynamic from "next/dynamic";
 import { ActiveAgentInfo, EvaluatedGateResult, LogicalGateRule, PRWithGates } from "@/types";
 import { GateIcon } from "@/components/ui/GateIcon";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
-import { MergeConfirmModal } from "@/components/MergeConfirmModal";
+import { getSizedAvatarUrl } from "@/lib/avatar";
 import { isPrAwaitingComment } from "@/lib/logicGates";
+
+const MergeConfirmModal = dynamic(
+  () => import("@/components/MergeConfirmModal").then((m) => m.MergeConfirmModal),
+  { ssr: false }
+);
 import { filterNonBotComments, getEffectiveLastComment } from "@/lib/botDetection";
 import { checkRebaseStatus } from "@/lib/rebaseDetector";
 import {
@@ -582,8 +588,12 @@ export const PRCard: React.FC<PRCardProps> = React.memo(function PRCard({
               {pr.user.avatar_url ? (
                 /* eslint-disable-next-line @next/next/no-img-element */
                 <img
-                  src={pr.user.avatar_url}
+                  src={getSizedAvatarUrl(pr.user.avatar_url, 40)}
                   alt={pr.user.login}
+                  width={16}
+                  height={16}
+                  loading="lazy"
+                  decoding="async"
                   className="w-4 h-4 rounded-full"
                 />
               ) : (
@@ -718,8 +728,12 @@ export const PRCard: React.FC<PRCardProps> = React.memo(function PRCard({
                       {comment.user.avatar_url ? (
                         /* eslint-disable-next-line @next/next/no-img-element */
                         <img
-                          src={comment.user.avatar_url}
+                          src={getSizedAvatarUrl(comment.user.avatar_url, 40)}
                           alt={comment.user.login}
+                          width={20}
+                          height={20}
+                          loading="lazy"
+                          decoding="async"
                           className="w-5 h-5 rounded-full border border-gray-200"
                         />
                       ) : (

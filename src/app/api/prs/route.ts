@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { fetchAuthenticatedUser, getRepoPullRequests, getRateLimitStatus, GitHubRateLimitError } from '@/lib/github';
 import { evaluateGatesForPR } from '@/lib/logicGates';
-import { loadConfig, loadRules } from '@/lib/storage';
+import { loadConfig, loadRules, toSafeClientConfig } from '@/lib/storage';
 import { loadActiveAgents, reconcileActiveAgents } from '@/lib/activeAgents';
 import { CompactEvaluatedGate, PRWithGates } from '@/types';
 
@@ -10,8 +10,7 @@ export const revalidate = 0;
 
 export async function GET(request: Request) {
   try {
-    const config = await loadConfig();
-    const rules = await loadRules();
+    const [config, rules] = await Promise.all([loadConfig(), loadRules()]);
 
     if (!config.githubToken) {
       return NextResponse.json(
@@ -47,17 +46,27 @@ export async function GET(request: Request) {
       );
     }
 
-    let currentUser: string | null = null;
-    try {
-      currentUser = await fetchAuthenticatedUser(config.githubToken);
-    } catch (err: unknown) {
-      if (err instanceof GitHubRateLimitError) {
+    // Fetch authenticated user (cached in memory) and all monitored repos IN PARALLEL
+    const [userResult, repoResults] = await Promise.all([
+      fetchAuthenticatedUser(config.githubToken)
+        .then((login) => ({ ok: true as const, login }))
+        .catch((err: unknown) => ({ ok: false as const, err })),
+      Promise.allSettled(
+        config.monitoredRepos.map(async (repoFullName) => ({
+          repoFullName,
+          prs: await getRepoPullRequests(repoFullName, config.githubToken, force),
+        }))
+      ),
+    ]);
+
+    if (!userResult.ok) {
+      if (userResult.err instanceof GitHubRateLimitError) {
         return NextResponse.json(
           {
             success: false,
-            error: err.message,
+            error: userResult.err.message,
             rateLimited: true,
-            resetAt: err.resetAt.toISOString(),
+            resetAt: userResult.err.resetAt.toISOString(),
             prs: [],
             prsWithGates: [],
             monitoredRepos: config.monitoredRepos || [],
@@ -65,42 +74,18 @@ export async function GET(request: Request) {
           { status: 200 }
         );
       }
-      console.warn('Could not determine authenticated user:', err);
+      console.warn('Could not determine authenticated user:', userResult.err);
     }
+    const currentUser: string | null = userResult.ok ? userResult.login : null;
 
     const allPRsWithGates: PRWithGates[] = [];
     const errors: string[] = [];
 
-    for (const repoFullName of config.monitoredRepos) {
-      try {
-        const prs = await getRepoPullRequests(repoFullName, config.githubToken, force);
-
-        const mappedPath = config.repoPaths[repoFullName] || process.env[`REPO_PATH_${repoFullName.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}`];
-
-        for (const pr of prs) {
-          if (mappedPath) {
-            pr.local_path = mappedPath;
-          }
-
-          // Prompts are rendered lazily when a user triggers an action instead of
-          // pre-rendering every (PR x rule) template on every poll.
-          const { evaluatedGates, needsAttention } = evaluateGatesForPR(
-            rules,
-            pr,
-            currentUser,
-            config.defaultAgent,
-            { includePrompt: false }
-          );
-
-          pr.needs_attention = needsAttention;
-
-          allPRsWithGates.push({
-            pr,
-            evaluatedGates,
-            needsAttention,
-          });
-        }
-      } catch (err: unknown) {
+    for (let i = 0; i < repoResults.length; i++) {
+      const repoFullName = config.monitoredRepos[i];
+      const settled = repoResults[i];
+      if (settled.status === 'rejected') {
+        const err = settled.reason;
         console.error(`Error fetching PRs for ${repoFullName}:`, err);
         if (err instanceof GitHubRateLimitError) {
           return NextResponse.json(
@@ -118,6 +103,36 @@ export async function GET(request: Request) {
         }
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(`${repoFullName}: ${msg}`);
+        continue;
+      }
+
+      const { prs } = settled.value;
+      const mappedPath =
+        config.repoPaths[repoFullName] ||
+        process.env[`REPO_PATH_${repoFullName.replace(/[^a-zA-Z0-9]/g, '_').toUpperCase()}`];
+
+      for (const pr of prs) {
+        if (mappedPath) {
+          pr.local_path = mappedPath;
+        }
+
+        // Prompts are rendered lazily when a user triggers an action instead of
+        // pre-rendering every (PR x rule) template on every poll.
+        const { evaluatedGates, needsAttention } = evaluateGatesForPR(
+          rules,
+          pr,
+          currentUser,
+          config.defaultAgent,
+          { includePrompt: false }
+        );
+
+        pr.needs_attention = needsAttention;
+
+        allPRsWithGates.push({
+          pr,
+          evaluatedGates,
+          needsAttention,
+        });
       }
     }
 
@@ -218,6 +233,7 @@ export async function GET(request: Request) {
       {
         success: true,
         currentUser,
+        config: toSafeClientConfig(config),
         rules,
         prsWithGates: compactPRsWithGates,
         activeAgents,

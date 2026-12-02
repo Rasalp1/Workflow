@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import dynamic from 'next/dynamic';
 import { ActiveAgentInfo, AgentType, AppConfig, CompactEvaluatedGate, EvaluatedGateResult, LogicalGateRule, PRWithGates } from '@/types';
 import { formatPromptTemplate, isPrAwaitingComment } from '@/lib/logicGates';
 import { getEffectiveLastComment } from '@/lib/botDetection';
@@ -9,12 +10,29 @@ import { Notice } from '@/components/ui/Notice';
 import { Header, WorkspaceBrand } from '@/components/Header';
 import { PRCard } from '@/components/PRCard';
 import { PRSidebar } from '@/components/PRSidebar';
-import { MergeHistorySidebar } from '@/components/MergeHistorySidebar';
-import { PromptModal } from '@/components/PromptModal';
-import { RulesEditorModal } from '@/components/RulesEditorModal';
-import { SettingsModal } from '@/components/SettingsModal';
-import { CloseWorktreesConfirmModal } from '@/components/CloseWorktreesConfirmModal';
 import { GitPullRequest, RefreshCw, Key } from 'lucide-react';
+
+// Code-split modals and slide-out drawers so they are excluded from the initial JS bundle
+const MergeHistorySidebar = dynamic(
+  () => import('@/components/MergeHistorySidebar').then((m) => m.MergeHistorySidebar),
+  { ssr: false }
+);
+const PromptModal = dynamic(
+  () => import('@/components/PromptModal').then((m) => m.PromptModal),
+  { ssr: false }
+);
+const RulesEditorModal = dynamic(
+  () => import('@/components/RulesEditorModal').then((m) => m.RulesEditorModal),
+  { ssr: false }
+);
+const SettingsModal = dynamic(
+  () => import('@/components/SettingsModal').then((m) => m.SettingsModal),
+  { ssr: false }
+);
+const CloseWorktreesConfirmModal = dynamic(
+  () => import('@/components/CloseWorktreesConfirmModal').then((m) => m.CloseWorktreesConfirmModal),
+  { ssr: false }
+);
 
 export default function Dashboard() {
   const [prsWithGates, setPrsWithGates] = useState<PRWithGates[]>([]);
@@ -135,6 +153,9 @@ export default function Dashboard() {
         setError(data.error);
         setPrsWithGates([]);
       } else {
+        if (data.config) {
+          setConfig(data.config);
+        }
         const responseRules: LogicalGateRule[] = Array.isArray(data.rules) ? data.rules : [];
         const rulesById = new Map<string, LogicalGateRule>(
           responseRules.map((rule) => [rule.id, rule])
@@ -226,17 +247,12 @@ export default function Dashboard() {
   }, []);
 
   useEffect(() => {
-    let isMounted = true;
+    // Run config/rules and initial PR load in parallel instead of a sequential waterfall.
+    // Use force=false on mount so warm server caches (e.g. from the menu bar poller) return immediately.
     const init = async () => {
-      await fetchConfigAndRules();
-      if (isMounted) {
-        await fetchPRs(true);
-      }
+      await Promise.all([fetchConfigAndRules(), fetchPRs(false)]);
     };
-    init();
-    return () => {
-      isMounted = false;
-    };
+    void init();
   }, [fetchConfigAndRules, fetchPRs]);
 
   // Filtered PR list — excluding bot accounts & matching searchQuery
@@ -318,96 +334,91 @@ export default function Dashboard() {
   }, [col2PRs, activeCol2PRId]);
 
 
-  // Scroll listeners to sync active PR highlight as the user scrolls each column (rAF-throttled)
+  // IntersectionObserver-based active PR tracking for Column 1 (avoids forced layout reads on scroll)
   useEffect(() => {
     const container = col1ScrollRef.current;
-    if (!container || col1PRs.length === 0) return;
+    if (!container || col1PRs.length === 0 || typeof IntersectionObserver === 'undefined') return;
 
-    let rafId: number | null = null;
-    const updateActive = () => {
-      rafId = null;
-      const containerTop = container.getBoundingClientRect().top;
-      let bestId: string | null = null;
-      let bestScore = -Infinity;
-
-      for (const { pr } of col1PRs) {
-        const cardId = `pr-card-${pr.repo_full_name}-${pr.number}`;
-        const el = document.getElementById(`col1-${cardId}`);
-        if (!el) continue;
-        const rect = el.getBoundingClientRect();
-        const visibleTop = Math.max(rect.top, containerTop);
-        const visibleBottom = Math.min(rect.bottom, containerTop + container.clientHeight);
-        const visibleHeight = Math.max(0, visibleBottom - visibleTop);
-        if (visibleHeight > bestScore) {
-          bestScore = visibleHeight;
-          bestId = cardId;
+    const visibilityMap = new Map<string, number>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const cardId = (entry.target as HTMLElement).dataset.prId;
+          if (!cardId) continue;
+          const visibleHeight = entry.isIntersecting ? entry.intersectionRect.height : 0;
+          visibilityMap.set(cardId, visibleHeight);
         }
+
+        let bestId: string | null = null;
+        let bestScore = -1;
+        for (const [cardId, score] of visibilityMap.entries()) {
+          if (score > bestScore) {
+            bestScore = score;
+            bestId = cardId;
+          }
+        }
+        if (bestId && bestScore > 0) {
+          setActiveCol1PRId((prev) => (prev === bestId ? prev : bestId));
+        }
+      },
+      {
+        root: container,
+        threshold: [0, 0.1, 0.25, 0.5, 0.75, 1],
       }
+    );
 
-      if (bestId) {
-        setActiveCol1PRId((prev) => (prev === bestId ? prev : bestId));
-      }
-    };
+    for (const { pr } of col1PRs) {
+      const cardId = `pr-card-${pr.repo_full_name}-${pr.number}`;
+      const el = document.getElementById(`col1-${cardId}`);
+      if (el) observer.observe(el);
+    }
 
-    const scheduleUpdate = () => {
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(updateActive);
-    };
-
-    // Run once immediately to set initial state
-    updateActive();
-    container.addEventListener('scroll', scheduleUpdate, { passive: true });
-    return () => {
-      container.removeEventListener('scroll', scheduleUpdate);
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-    };
+    return () => observer.disconnect();
   }, [col1PRs]);
 
-  // Scroll listeners to sync Column 2 active state (rAF-throttled)
+  // IntersectionObserver-based active PR tracking for Column 2
   useEffect(() => {
     const container = col2ScrollRef.current;
-    if (!container || col2PRs.length === 0) return;
+    if (!container || col2PRs.length === 0 || typeof IntersectionObserver === 'undefined') return;
 
-    let rafId: number | null = null;
-    const updateActive = () => {
-      rafId = null;
-      const containerTop = container.getBoundingClientRect().top;
-      let bestId: string | null = null;
-      let bestScore = -Infinity;
-
-      for (const { pr } of col2PRs) {
-        const cardId = `pr-card-${pr.repo_full_name}-${pr.number}`;
-        const el = document.getElementById(`col2-${cardId}`);
-        if (!el) continue;
-        const rect = el.getBoundingClientRect();
-        const visibleTop = Math.max(rect.top, containerTop);
-        const visibleBottom = Math.min(rect.bottom, containerTop + container.clientHeight);
-        const visibleHeight = Math.max(0, visibleBottom - visibleTop);
-        if (visibleHeight > bestScore) {
-          bestScore = visibleHeight;
-          bestId = cardId;
+    const visibilityMap = new Map<string, number>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const cardId = (entry.target as HTMLElement).dataset.prId;
+          if (!cardId) continue;
+          const visibleHeight = entry.isIntersecting ? entry.intersectionRect.height : 0;
+          visibilityMap.set(cardId, visibleHeight);
         }
+
+        let bestId: string | null = null;
+        let bestScore = -1;
+        for (const [cardId, score] of visibilityMap.entries()) {
+          if (score > bestScore) {
+            bestScore = score;
+            bestId = cardId;
+          }
+        }
+        if (bestId && bestScore > 0) {
+          setActiveCol2PRId((prev) => (prev === bestId ? prev : bestId));
+        }
+      },
+      {
+        root: container,
+        threshold: [0, 0.1, 0.25, 0.5, 0.75, 1],
       }
+    );
 
-      if (bestId) {
-        setActiveCol2PRId((prev) => (prev === bestId ? prev : bestId));
-      }
-    };
+    for (const { pr } of col2PRs) {
+      const cardId = `pr-card-${pr.repo_full_name}-${pr.number}`;
+      const el = document.getElementById(`col2-${cardId}`);
+      if (el) observer.observe(el);
+    }
 
-    const scheduleUpdate = () => {
-      if (rafId !== null) return;
-      rafId = window.requestAnimationFrame(updateActive);
-    };
-
-    updateActive();
-    container.addEventListener('scroll', scheduleUpdate, { passive: true });
-    return () => {
-      container.removeEventListener('scroll', scheduleUpdate);
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-    };
+    return () => observer.disconnect();
   }, [col2PRs]);
 
-  const handleSelectPR = (cardId: string, position: 'top' | 'bottom' = 'bottom') => {
+  const handleSelectPR = useCallback((cardId: string, position: 'top' | 'bottom' = 'bottom') => {
     const foundPR = prsWithGates.find(
       ({ pr }) => `pr-card-${pr.repo_full_name}-${pr.number}` === cardId
     );
@@ -473,7 +484,7 @@ export default function Dashboard() {
         }
       }
     }, 100);
-  };
+  }, [prsWithGates, col1PRs, col2PRs, col1Repo, col2Repo, monitoredRepos]);
 
   const handleCol1RepoChange = (newRepo: string) => {
     setCol1Repo(newRepo);
@@ -1038,35 +1049,41 @@ export default function Dashboard() {
       )}
 
       {/* Rules Editor Modal */}
-      <RulesEditorModal
-        isOpen={isRulesModalOpen}
-        onClose={() => setIsRulesModalOpen(false)}
-        rules={rules}
-        onSaveRules={handleSaveRules}
-        currentUser={currentUser}
-      />
+      {isRulesModalOpen && (
+        <RulesEditorModal
+          isOpen={isRulesModalOpen}
+          onClose={() => setIsRulesModalOpen(false)}
+          rules={rules}
+          onSaveRules={handleSaveRules}
+          currentUser={currentUser}
+        />
+      )}
 
       {/* Settings Modal */}
-      <SettingsModal
-        isOpen={isSettingsModalOpen}
-        onClose={() => setIsSettingsModalOpen(false)}
-        config={config}
-        onSaveConfig={handleSaveConfig}
-      />
+      {isSettingsModalOpen && (
+        <SettingsModal
+          isOpen={isSettingsModalOpen}
+          onClose={() => setIsSettingsModalOpen(false)}
+          config={config}
+          onSaveConfig={handleSaveConfig}
+        />
+      )}
 
       {/* Close All Worktrees Confirm Modal */}
-      <CloseWorktreesConfirmModal
-        isOpen={isCloseWorktreesModalOpen}
-        onClose={() => {
-          if (!isClosingWorktrees) {
-            setIsCloseWorktreesModalOpen(false);
-            setCloseWorktreesError(null);
-          }
-        }}
-        onConfirm={handleConfirmCloseAllWorktrees}
-        isClosing={isClosingWorktrees}
-        error={closeWorktreesError}
-      />
+      {isCloseWorktreesModalOpen && (
+        <CloseWorktreesConfirmModal
+          isOpen={isCloseWorktreesModalOpen}
+          onClose={() => {
+            if (!isClosingWorktrees) {
+              setIsCloseWorktreesModalOpen(false);
+              setCloseWorktreesError(null);
+            }
+          }}
+          onConfirm={handleConfirmCloseAllWorktrees}
+          isClosing={isClosingWorktrees}
+          error={closeWorktreesError}
+        />
+      )}
     </div>
   );
 }

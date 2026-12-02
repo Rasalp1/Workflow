@@ -34,12 +34,20 @@ export async function GET(request: Request) {
     const closedHistory: MergeHistoryEntry[] = [];
     const errors: string[] = [];
 
-    for (const repoFullName of config.monitoredRepos) {
-      try {
-        const { merged, closed } = await getRepoPRHistory(repoFullName, config.githubToken, force);
-        mergeHistory.push(...merged);
-        closedHistory.push(...closed);
-      } catch (error: unknown) {
+    const settledResults = await Promise.allSettled(
+      config.monitoredRepos.map((repoFullName) =>
+        getRepoPRHistory(repoFullName, config.githubToken, force)
+      )
+    );
+
+    for (let i = 0; i < settledResults.length; i++) {
+      const repoFullName = config.monitoredRepos[i];
+      const settled = settledResults[i];
+      if (settled.status === 'fulfilled') {
+        mergeHistory.push(...settled.value.merged);
+        closedHistory.push(...settled.value.closed);
+      } else {
+        const error = settled.reason;
         if (error instanceof GitHubRateLimitError) {
           return NextResponse.json({
             error: error.message,

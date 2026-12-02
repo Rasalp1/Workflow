@@ -66,7 +66,15 @@ export function releaseSlot(): void {
 
 // In-memory short TTL cache for full repo PR responses to coalesce rapid/concurrent polls
 const repoPrsCache = new Map<string, { prs: PullRequest[]; timestamp: number }>();
-const REPO_CACHE_TTL_MS = 4000; // 4 seconds (coalesces rapid concurrent polls while keeping updates near-instant)
+const REPO_CACHE_TTL_MS = 15000; // 15 seconds (reuses warm menu-bar/dashboard fetches; bypassed on force=true)
+
+// In-memory cache for authenticated GitHub user login per token (avoids GET /user on every poll)
+const authenticatedUserCache = new Map<string, { login: string | null; timestamp: number }>();
+const inFlightUserFetches = new Map<string, Promise<string | null>>();
+const AUTH_USER_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+// Track pending background mergeable-status refresh timers per repo
+const pendingMergeStatusRefreshes = new Set<string>();
 
 // Bounded LRU cache for detailed PR objects keyed by `${repoFullName}#${prNumber}`.
 // Keying by PR identity (instead of including updated_at) ensures updates overwrite
@@ -128,6 +136,23 @@ export function getCachedPullRequest(repoFullName: string, prNumber: number): Pu
   return prDetailsCache.get(`${repoFullName}#${prNumber}`)?.pr;
 }
 
+export function getWarmCachedRepoPullRequests(repoFullName: string): PullRequest[] | null {
+  const entry = repoPrsCache.get(repoFullName);
+  if (!entry) return null;
+  if (Date.now() - entry.timestamp >= REPO_CACHE_TTL_MS * 4) return null;
+  return entry.prs;
+}
+
+export function getCachedAuthenticatedUser(token?: string): string | null | undefined {
+  const key = token || process.env.GITHUB_TOKEN || '';
+  if (!key) return undefined;
+  const cached = authenticatedUserCache.get(key);
+  if (cached && Date.now() - cached.timestamp < AUTH_USER_CACHE_TTL_MS) {
+    return cached.login;
+  }
+  return undefined;
+}
+
 export function getGitHubCacheStats(): {
   prDetailsSize: number;
   repoPrsSize: number;
@@ -182,6 +207,9 @@ export function clearGitHubCache() {
   mergeHistoryCache.clear();
   inFlightRepoFetches.clear();
   inFlightHistoryFetches.clear();
+  authenticatedUserCache.clear();
+  inFlightUserFetches.clear();
+  pendingMergeStatusRefreshes.clear();
   rateLimitResetTimestamp = null;
 }
 
@@ -330,6 +358,472 @@ export interface PRMergeStatus {
   mergeable?: boolean | null;
 }
 
+interface GraphQLActor {
+  __typename?: string | null;
+  login?: string | null;
+  avatarUrl?: string | null;
+  url?: string | null;
+}
+
+interface GraphQLCommentNode {
+  databaseId?: number | null;
+  body?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  url?: string | null;
+  path?: string | null;
+  line?: number | null;
+  originalLine?: number | null;
+  author?: GraphQLActor | null;
+}
+
+interface GraphQLReviewNode {
+  databaseId?: number | null;
+  body?: string | null;
+  state?: string | null;
+  submittedAt?: string | null;
+  createdAt?: string | null;
+  url?: string | null;
+  author?: GraphQLActor | null;
+}
+
+interface GraphQLCommitNode {
+  commit?: {
+    oid?: string | null;
+    authoredDate?: string | null;
+    committedDate?: string | null;
+    message?: string | null;
+    statusCheckRollup?: {
+      state?: string | null;
+    } | null;
+  } | null;
+}
+
+interface GraphQLPullRequestNode {
+  databaseId?: number | null;
+  number: number;
+  title?: string | null;
+  body?: string | null;
+  state?: string | null;
+  isDraft?: boolean | null;
+  url?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  headRefName?: string | null;
+  headRefOid?: string | null;
+  baseRefName?: string | null;
+  mergeable?: string | null;
+  mergeStateStatus?: string | null;
+  author?: GraphQLActor | null;
+  comments?: { nodes?: Array<GraphQLCommentNode | null> | null } | null;
+  reviews?: { nodes?: Array<GraphQLReviewNode | null> | null } | null;
+  reviewThreads?: {
+    nodes?: Array<{
+      comments?: { nodes?: Array<GraphQLCommentNode | null> | null } | null;
+    } | null> | null;
+  } | null;
+  commits?: { nodes?: Array<GraphQLCommitNode | null> | null } | null;
+}
+
+function mapGraphQLCheckState(state?: string | null): 'success' | 'failure' | 'pending' | 'unknown' {
+  if (!state) return 'unknown';
+  const upper = state.toUpperCase();
+  if (upper === 'SUCCESS') return 'success';
+  if (upper === 'FAILURE' || upper === 'ERROR') return 'failure';
+  if (upper === 'PENDING' || upper === 'EXPECTED') return 'pending';
+  return 'unknown';
+}
+
+function scheduleBackgroundMergeStatusRefresh(
+  owner: string,
+  repo: string,
+  repoFullName: string,
+  token?: string
+): void {
+  if (pendingMergeStatusRefreshes.has(repoFullName)) return;
+  pendingMergeStatusRefreshes.add(repoFullName);
+
+  const timer = setTimeout(async () => {
+    try {
+      const refreshed = await fetchRepoPRsMergeStatus(owner, repo, token, false);
+      if (refreshed.size === 0) return;
+
+      for (const [prNumber, status] of refreshed.entries()) {
+        if (status.mergeableState === 'unknown') continue;
+        const cached = prDetailsCache.get(`${repoFullName}#${prNumber}`);
+        if (cached) {
+          cached.pr.has_merge_conflicts = status.hasMergeConflicts;
+          if (status.mergeableState) {
+            cached.pr.mergeable_state = status.mergeableState;
+          }
+        }
+      }
+
+      const cachedRepo = repoPrsCache.get(repoFullName);
+      if (cachedRepo) {
+        for (const pr of cachedRepo.prs) {
+          const status = refreshed.get(pr.number);
+          if (status && status.mergeableState !== 'unknown') {
+            pr.has_merge_conflicts = status.hasMergeConflicts;
+            if (status.mergeableState) {
+              pr.mergeable_state = status.mergeableState;
+            }
+          }
+        }
+      }
+    } catch {
+      // Best-effort background refresh
+    } finally {
+      pendingMergeStatusRefreshes.delete(repoFullName);
+    }
+  }, 1500);
+
+  if (typeof timer === 'object' && 'unref' in timer && typeof timer.unref === 'function') {
+    timer.unref();
+  }
+}
+
+/**
+ * Fetches all open PRs for a repository in a SINGLE GitHub GraphQL request
+ * (replacing 2 + 6*N REST requests). Returns null if GraphQL is unavailable or
+ * returns a minimal payload, allowing callers to fall back to the REST path.
+ */
+async function fetchRepoPullRequestsGraphQL(
+  owner: string,
+  repo: string,
+  repoFullName: string,
+  token?: string
+): Promise<{ pullRequests: PullRequest[]; hasUnknownMergeStatus: boolean } | null> {
+  const authToken = token || process.env.GITHUB_TOKEN;
+  if (!authToken) return null;
+
+  const rateLimit = getRateLimitStatus();
+  if (rateLimit.isRateLimited && rateLimit.resetAt) {
+    throw new GitHubRateLimitError(
+      `GitHub API rate limit exceeded. Resets at ${rateLimit.resetAt.toLocaleTimeString()} (in ~${rateLimit.resetMinutes} min).`,
+      rateLimit.resetAt
+    );
+  }
+
+  const query = `
+    query GetOpenPRsFull($owner: String!, $name: String!) {
+      repository(owner: $owner, name: $name) {
+        pullRequests(states: [OPEN], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+          nodes {
+            databaseId
+            number
+            title
+            body
+            state
+            isDraft
+            url
+            createdAt
+            updatedAt
+            headRefName
+            headRefOid
+            baseRefName
+            mergeable
+            mergeStateStatus
+            author {
+              __typename
+              login
+              avatarUrl
+              url
+            }
+            comments(last: 100) {
+              nodes {
+                databaseId
+                body
+                createdAt
+                updatedAt
+                url
+                author {
+                  __typename
+                  login
+                  avatarUrl
+                  url
+                }
+              }
+            }
+            reviews(last: 100) {
+              nodes {
+                databaseId
+                body
+                state
+                submittedAt
+                createdAt
+                url
+                author {
+                  __typename
+                  login
+                  avatarUrl
+                  url
+                }
+              }
+            }
+            reviewThreads(last: 50) {
+              nodes {
+                comments(last: 20) {
+                  nodes {
+                    databaseId
+                    body
+                    createdAt
+                    updatedAt
+                    url
+                    path
+                    line
+                    originalLine
+                    author {
+                      __typename
+                      login
+                      avatarUrl
+                      url
+                    }
+                  }
+                }
+              }
+            }
+            commits(last: 100) {
+              nodes {
+                commit {
+                  oid
+                  authoredDate
+                  committedDate
+                  message
+                  statusCheckRollup {
+                    state
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  `;
+
+  await acquireSlot();
+  let res: Response;
+  try {
+    res = await fetch('https://api.github.com/graphql', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        'Content-Type': 'application/json',
+        'User-Agent': 'Workflow-Dashboard-App',
+      },
+      body: JSON.stringify({ query, variables: { owner, name: repo } }),
+    });
+  } finally {
+    releaseSlot();
+  }
+
+  if (!res.ok) {
+    const errorText = await res.text();
+    if (res.status === 403 || res.status === 429) {
+      const rateInfo = handleRateLimitHeaders(res, errorText);
+      if (rateInfo) {
+        rateLimitResetTimestamp = rateInfo.resetAt.getTime();
+        const mins = Math.max(1, Math.ceil((rateLimitResetTimestamp - Date.now()) / 60000));
+        const desc = rateInfo.isSecondary ? 'secondary/burst rate limit' : 'hourly quota';
+        throw new GitHubRateLimitError(
+          `GitHub API ${desc} exceeded. Resets at ${rateInfo.resetAt.toLocaleTimeString()} (in ~${mins} min${mins === 1 ? '' : 's'}).`,
+          rateInfo.resetAt,
+          rateInfo.isSecondary
+        );
+      }
+    }
+    return null;
+  }
+
+  const json = await res.json();
+  if (json.errors && json.errors.length > 0) {
+    const rateError = json.errors.find((e: { type?: string }) => e.type === 'RATE_LIMITED');
+    if (rateError) {
+      const resetAt = new Date(Date.now() + 60000);
+      rateLimitResetTimestamp = resetAt.getTime();
+      throw new GitHubRateLimitError(
+        `GitHub API secondary rate limit exceeded. Resets at ${resetAt.toLocaleTimeString()} (in ~1 min).`,
+        resetAt,
+        true
+      );
+    }
+    return null;
+  }
+
+  const nodes = json.data?.repository?.pullRequests?.nodes as GraphQLPullRequestNode[] | undefined;
+  if (!Array.isArray(nodes)) return null;
+
+  // Verify the response actually contains full PR fields (protects against minimal mocks/schemas)
+  if (nodes.length > 0 && (nodes[0].title === undefined || nodes[0].headRefName === undefined)) {
+    return null;
+  }
+
+  const openPrNumbers = new Set<number>();
+  let hasUnknownMergeStatus = false;
+  const pullRequests: PullRequest[] = [];
+
+  for (const node of nodes) {
+    const authorLogin = node.author?.login || 'unknown';
+    if (
+      authorLogin === 'github-actions[bot]' ||
+      authorLogin.toLowerCase().includes('github-actions')
+    ) {
+      continue;
+    }
+
+    openPrNumbers.add(node.number);
+    const prCacheKey = `${repoFullName}#${node.number}`;
+    const prevCached = prDetailsCache.get(prCacheKey)?.pr;
+
+    const rawIssueComments = (node.comments?.nodes || []).filter((c): c is GraphQLCommentNode => Boolean(c));
+    const formattedIssueComments: PRComment[] = rawIssueComments.map((c, idx) => ({
+      id: c.databaseId ?? idx + 1,
+      user: {
+        login: c.author?.login || 'unknown',
+        avatar_url: c.author?.avatarUrl || '',
+        html_url: c.author?.url || (c.author?.login ? `https://github.com/${c.author.login}` : ''),
+        type: c.author?.__typename || undefined,
+      },
+      body: c.body || '',
+      created_at: c.createdAt || new Date().toISOString(),
+      updated_at: c.updatedAt || c.createdAt || new Date().toISOString(),
+      html_url: c.url || '',
+      is_review_comment: false,
+    }));
+
+    const rawReviewComments: GraphQLCommentNode[] = [];
+    for (const thread of node.reviewThreads?.nodes || []) {
+      for (const c of thread?.comments?.nodes || []) {
+        if (c) rawReviewComments.push(c);
+      }
+    }
+    const formattedReviewComments: PRComment[] = rawReviewComments.map((c, idx) => ({
+      id: c.databaseId ?? idx + 1,
+      user: {
+        login: c.author?.login || 'unknown',
+        avatar_url: c.author?.avatarUrl || '',
+        html_url: c.author?.url || (c.author?.login ? `https://github.com/${c.author.login}` : ''),
+        type: c.author?.__typename || undefined,
+      },
+      body: c.body || '',
+      created_at: c.createdAt || new Date().toISOString(),
+      updated_at: c.updatedAt || c.createdAt || new Date().toISOString(),
+      html_url: c.url || '',
+      path: c.path || undefined,
+      line: c.line ?? c.originalLine ?? undefined,
+      is_review_comment: true,
+    }));
+
+    const rawReviews = (node.reviews?.nodes || []).filter((r): r is GraphQLReviewNode => Boolean(r));
+    const formattedReviews: PRComment[] = rawReviews.map((r, idx) => {
+      const rawBody = r.body || '';
+      const state = r.state || 'REVIEW';
+      const formattedState = state.replace(/_/g, ' ');
+      const fallbackBody = `*Submitted PR review: ${formattedState}*`;
+      const timestamp = r.submittedAt || r.createdAt || new Date().toISOString();
+      return {
+        id: r.databaseId ?? idx + 1,
+        user: {
+          login: r.author?.login || 'unknown',
+          avatar_url: r.author?.avatarUrl || '',
+          html_url: r.author?.url || (r.author?.login ? `https://github.com/${r.author.login}` : ''),
+          type: r.author?.__typename || undefined,
+        },
+        body: rawBody.trim().length > 0 ? rawBody : fallbackBody,
+        created_at: timestamp,
+        updated_at: timestamp,
+        html_url: r.url || '',
+        is_review_comment: true,
+        review_state: state,
+      };
+    });
+
+    const nonBotIssueComments = formattedIssueComments.filter((c) => !isBotComment(c));
+    const nonBotReviewComments = formattedReviewComments.filter((c) => !isBotComment(c));
+    const nonBotReviews = formattedReviews.filter((r) => !isBotComment(r));
+
+    const allComments = [...nonBotIssueComments, ...nonBotReviewComments, ...nonBotReviews].sort(
+      (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+    );
+
+    const lastComment = allComments.length > 0 ? allComments[allComments.length - 1] : undefined;
+
+    const commitNodes = (node.commits?.nodes || []).filter((c): c is GraphQLCommitNode => Boolean(c?.commit));
+    const formattedCommits: PRCommit[] = commitNodes.map((c) => ({
+      sha: c.commit?.oid || '',
+      author_date: c.commit?.authoredDate || '',
+      committer_date: c.commit?.committedDate || c.commit?.authoredDate || '',
+      message: c.commit?.message || '',
+    }));
+
+    const lastCommitRollup = commitNodes.length > 0
+      ? commitNodes[commitNodes.length - 1]?.commit?.statusCheckRollup?.state
+      : undefined;
+    const checksStatus = mapGraphQLCheckState(lastCommitRollup);
+
+    const mergeableRaw = node.mergeable;
+    const statusRaw = node.mergeStateStatus;
+    const isUnknownMerge = !mergeableRaw || mergeableRaw === 'UNKNOWN' || statusRaw === 'UNKNOWN';
+    if (isUnknownMerge) {
+      hasUnknownMergeStatus = true;
+    }
+
+    const hasMergeConflicts = isUnknownMerge
+      ? Boolean(prevCached?.has_merge_conflicts)
+      : mergeableRaw === 'CONFLICTING' || statusRaw === 'DIRTY';
+
+    const mergeableState = isUnknownMerge
+      ? prevCached?.mergeable_state || 'unknown'
+      : statusRaw
+        ? statusRaw.toLowerCase()
+        : undefined;
+
+    const updatedAt = node.updatedAt || '';
+    const prObj: PullRequest = {
+      id: node.databaseId ?? node.number,
+      number: node.number,
+      title: node.title || '',
+      body: node.body || '',
+      state: 'open',
+      is_draft: Boolean(node.isDraft),
+      html_url: node.url || `https://github.com/${repoFullName}/pull/${node.number}`,
+      created_at: node.createdAt || '',
+      updated_at: updatedAt,
+      head: {
+        ref: node.headRefName || '',
+        sha: node.headRefOid || '',
+      },
+      base: {
+        ref: node.baseRefName || 'main',
+      },
+      user: {
+        login: authorLogin,
+        avatar_url: node.author?.avatarUrl || '',
+        html_url: node.author?.url || (node.author?.login ? `https://github.com/${node.author.login}` : ''),
+        type: node.author?.__typename || undefined,
+      },
+      repo_owner: owner,
+      repo_name: repo,
+      repo_full_name: repoFullName,
+      comments_count: allComments.length,
+      review_comments_count: nonBotReviewComments.length + nonBotReviews.length,
+      comments: allComments,
+      commits: formattedCommits,
+      last_comment: lastComment,
+      checks_status: checksStatus,
+      has_merge_conflicts: hasMergeConflicts,
+      mergeable_state: mergeableState,
+    };
+
+    setPrDetailsCacheEntry(prCacheKey, updatedAt, prObj);
+    pullRequests.push(prObj);
+  }
+
+  pruneClosedPrsFromCache(repoFullName, openPrNumbers);
+  return { pullRequests, hasUnknownMergeStatus };
+}
+
 /**
  * Fetches the live mergeable and mergeStateStatus for all open PRs in a repository via GitHub GraphQL API.
  * This triggers GitHub's background calculation and provides 1-request bulk conflict detection.
@@ -337,7 +831,8 @@ export interface PRMergeStatus {
 export async function fetchRepoPRsMergeStatus(
   owner: string,
   repo: string,
-  token?: string
+  token?: string,
+  retryUnknown = false
 ): Promise<Map<number, PRMergeStatus>> {
   const result = new Map<number, PRMergeStatus>();
   const authToken = token || process.env.GITHUB_TOKEN;
@@ -409,8 +904,8 @@ export async function fetchRepoPRsMergeStatus(
     }
 
     // If some PRs are UNKNOWN, GitHub's background calculation was just triggered.
-    // Wait 1.2s and retry once to retrieve calculated conflict status.
-    if (unknownNumbers.length > 0) {
+    // Only block-retry if explicitly requested; default is non-blocking background refresh.
+    if (retryUnknown && unknownNumbers.length > 0) {
       await new Promise((r) => setTimeout(r, 1200));
       await acquireSlot();
       try {
@@ -474,10 +969,28 @@ export async function getRepoPullRequests(
   }
 
   const fetchPromise = (async () => {
-    // Fetch open pull requests (REST) and live PR merge status (GraphQL) in parallel
+    // Fast path: fetch all open PRs + comments + reviews + commits + checks + mergeable
+    // in a SINGLE GraphQL request instead of 2 + 6*N REST requests.
+    try {
+      const gqlResult = await fetchRepoPullRequestsGraphQL(owner, repo, repoFullName, token);
+      if (gqlResult) {
+        const cacheTimestamp = Date.now();
+        sweepExpiredRepoCaches(cacheTimestamp);
+        repoPrsCache.set(repoFullName, { prs: gqlResult.pullRequests, timestamp: cacheTimestamp });
+        if (gqlResult.hasUnknownMergeStatus) {
+          scheduleBackgroundMergeStatusRefresh(owner, repo, repoFullName, token);
+        }
+        return gqlResult.pullRequests;
+      }
+    } catch (err) {
+      if (err instanceof GitHubRateLimitError) throw err;
+      // Fall back to REST path below
+    }
+
+    // Fallback path: REST API (used when no token is configured or GraphQL returns minimal data)
     const [prsData, liveMergeStatusMap] = await Promise.all([
       fetchGitHubAPI(`/repos/${owner}/${repo}/pulls?state=open&sort=updated&direction=desc`, token, true),
-      fetchRepoPRsMergeStatus(owner, repo, token),
+      fetchRepoPRsMergeStatus(owner, repo, token, false),
     ]);
 
     // Filter out PRs created by github-actions[bot]
@@ -976,6 +1489,16 @@ export async function getRepoMergeHistory(
 }
 
 export async function fetchAuthenticatedUser(token?: string): Promise<string | null> {
+  const cacheKey = token || process.env.GITHUB_TOKEN || '';
+  if (cacheKey) {
+    const cached = authenticatedUserCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < AUTH_USER_CACHE_TTL_MS) {
+      return cached.login;
+    }
+    const inFlight = inFlightUserFetches.get(cacheKey);
+    if (inFlight) return inFlight;
+  }
+
   const rateLimit = getRateLimitStatus();
   if (rateLimit.isRateLimited && rateLimit.resetAt) {
     throw new GitHubRateLimitError(
@@ -983,14 +1506,32 @@ export async function fetchAuthenticatedUser(token?: string): Promise<string | n
       rateLimit.resetAt
     );
   }
-  try {
-    const user = await fetchGitHubAPI('/user', token);
-    return user.login || null;
-  } catch (err) {
-    if (err instanceof GitHubRateLimitError) {
-      throw err;
+
+  const requestPromise = (async () => {
+    try {
+      const user = await fetchGitHubAPI('/user', token);
+      const login = user.login || null;
+      if (cacheKey && login) {
+        authenticatedUserCache.set(cacheKey, { login, timestamp: Date.now() });
+      }
+      return login;
+    } catch (err) {
+      if (err instanceof GitHubRateLimitError) {
+        throw err;
+      }
+      return null;
     }
-    return null;
+  })();
+
+  if (cacheKey) {
+    inFlightUserFetches.set(cacheKey, requestPromise);
+  }
+  try {
+    return await requestPromise;
+  } finally {
+    if (cacheKey) {
+      inFlightUserFetches.delete(cacheKey);
+    }
   }
 }
 

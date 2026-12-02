@@ -7,6 +7,23 @@ const DATA_DIR = path.join(process.cwd(), '.workflow-data');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const RULES_FILE = path.join(DATA_DIR, 'rules.json');
 
+// In-memory mtime-validated caches to avoid re-reading JSON and running migrations on every poll
+let cachedConfigFile: { mtimeMs: number; data: Record<string, unknown> } | null = null;
+let cachedRulesFile: { mtimeMs: number; rules: LogicalGateRule[] } | null = null;
+
+export function toSafeClientConfig(config: AppConfig): AppConfig {
+  const rawToken = config.githubToken || '';
+  const maskedToken = rawToken
+    ? `${rawToken.substring(0, 4)}...${rawToken.substring(Math.max(0, rawToken.length - 4))}`
+    : '';
+  return {
+    ...config,
+    githubToken: '',
+    hasToken: Boolean(rawToken),
+    maskedToken,
+  };
+}
+
 export const DEFAULT_RULES: LogicalGateRule[] = [
   {
     id: 'convert-draft-to-ready',
@@ -283,8 +300,15 @@ export async function loadConfig(): Promise<AppConfig> {
 
   if (existsSync(CONFIG_FILE)) {
     try {
-      const fileContent = await fs.readFile(CONFIG_FILE, 'utf-8');
-      const data = JSON.parse(fileContent);
+      const stat = await fs.stat(CONFIG_FILE);
+      let data: Record<string, unknown>;
+      if (cachedConfigFile && cachedConfigFile.mtimeMs === stat.mtimeMs) {
+        data = cachedConfigFile.data;
+      } else {
+        const fileContent = await fs.readFile(CONFIG_FILE, 'utf-8');
+        data = JSON.parse(fileContent);
+        cachedConfigFile = { mtimeMs: stat.mtimeMs, data };
+      }
 
       const cleanedStoredPaths: Record<string, string> = {};
       if (data.repoPaths && typeof data.repoPaths === 'object') {
@@ -292,7 +316,7 @@ export async function loadConfig(): Promise<AppConfig> {
           ...envRepos,
           ...(Array.isArray(data.monitoredRepos) ? data.monitoredRepos : []),
         ];
-        for (const [key, value] of Object.entries(data.repoPaths)) {
+        for (const [key, value] of Object.entries(data.repoPaths as Record<string, unknown>)) {
           if (typeof value === 'string') {
             if (/^[\w.-]+\/[\w.-]+$/.test(key)) {
               cleanedStoredPaths[key] = value;
@@ -339,12 +363,18 @@ export async function saveConfig(config: AppConfig): Promise<void> {
     repoPaths: cleanedRepoPaths,
   };
   await atomicWriteJson(CONFIG_FILE, cleanedConfig);
+  cachedConfigFile = null;
 }
 
 export async function loadRules(): Promise<LogicalGateRule[]> {
   await ensureDataDirExists();
   if (existsSync(RULES_FILE)) {
     try {
+      const stat = await fs.stat(RULES_FILE);
+      if (cachedRulesFile && cachedRulesFile.mtimeMs === stat.mtimeMs) {
+        return cachedRulesFile.rules;
+      }
+
       const fileContent = await fs.readFile(RULES_FILE, 'utf-8');
       const rules = JSON.parse(fileContent);
       if (Array.isArray(rules) && rules.length > 0) {
@@ -531,6 +561,11 @@ export async function loadRules(): Promise<LogicalGateRule[]> {
           await saveRules(cleanedRules);
         }
 
+        const latestStat = await fs.stat(RULES_FILE).catch(() => null);
+        if (latestStat) {
+          cachedRulesFile = { mtimeMs: latestStat.mtimeMs, rules: cleanedRules };
+        }
+
         return cleanedRules;
       }
     } catch (e) {
@@ -542,4 +577,5 @@ export async function loadRules(): Promise<LogicalGateRule[]> {
 
 export async function saveRules(rules: LogicalGateRule[]): Promise<void> {
   await atomicWriteJson(RULES_FILE, rules);
+  cachedRulesFile = null;
 }

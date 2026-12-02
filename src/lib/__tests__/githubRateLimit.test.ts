@@ -9,6 +9,7 @@ import {
   getGitHubCacheStats,
   getCachedPullRequest,
   getRepoPullRequests,
+  fetchAuthenticatedUser,
   GitHubRateLimitError,
 } from '../github.ts';
 
@@ -255,6 +256,132 @@ describe('GitHub Rate Limit and Concurrency Protections', () => {
         assert.strictEqual(getGitHubCacheStats().prDetailsSize, 1);
         assert.strictEqual(getCachedPullRequest('org/repo', 10)?.updated_at, '2026-08-12T12:00:00Z');
         assert.strictEqual(getCachedPullRequest('org/repo', 11), undefined);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+  });
+
+  describe('Single-request GraphQL PR fetch and authenticated user cache', () => {
+    it('fetches all open PRs, comments, reviews, commits, and checks in 1 GraphQL request', async () => {
+      const originalFetch = globalThis.fetch;
+      let fetchCalls = 0;
+
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        fetchCalls++;
+        const url = String(input);
+        assert.ok(url.includes('/graphql'), `Expected single /graphql request, got ${url}`);
+        return new Response(
+          JSON.stringify({
+            data: {
+              repository: {
+                pullRequests: {
+                  nodes: [
+                    {
+                      databaseId: 101,
+                      number: 42,
+                      title: 'Optimize performance',
+                      body: 'PR description',
+                      state: 'OPEN',
+                      isDraft: false,
+                      url: 'https://github.com/org/repo/pull/42',
+                      createdAt: '2026-09-01T10:00:00Z',
+                      updatedAt: '2026-09-02T10:00:00Z',
+                      headRefName: 'perf/graphql',
+                      headRefOid: 'abc123',
+                      baseRefName: 'main',
+                      mergeable: 'MERGEABLE',
+                      mergeStateStatus: 'CLEAN',
+                      author: { __typename: 'User', login: 'alice', avatarUrl: 'https://avatars.githubusercontent.com/u/1', url: 'https://github.com/alice' },
+                      comments: {
+                        nodes: [
+                          {
+                            databaseId: 201,
+                            body: 'Looks great!',
+                            createdAt: '2026-09-02T09:00:00Z',
+                            updatedAt: '2026-09-02T09:00:00Z',
+                            url: 'https://github.com/org/repo/pull/42#issuecomment-201',
+                            author: { __typename: 'User', login: 'bob', avatarUrl: '', url: '' },
+                          },
+                          {
+                            databaseId: 202,
+                            body: 'Deploy preview ready',
+                            createdAt: '2026-09-02T09:30:00Z',
+                            updatedAt: '2026-09-02T09:30:00Z',
+                            url: '',
+                            author: { __typename: 'Bot', login: 'netlify[bot]', avatarUrl: '', url: '' },
+                          },
+                        ],
+                      },
+                      reviews: { nodes: [] },
+                      reviewThreads: { nodes: [] },
+                      commits: {
+                        nodes: [
+                          {
+                            commit: {
+                              oid: 'abc123',
+                              authoredDate: '2026-09-02T08:00:00Z',
+                              committedDate: '2026-09-02T08:00:00Z',
+                              message: 'feat: single graphql query',
+                              statusCheckRollup: { state: 'SUCCESS' },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      try {
+        const prs = await getRepoPullRequests('org/repo', 'test-token', true);
+        assert.strictEqual(fetchCalls, 1);
+        assert.strictEqual(prs.length, 1);
+        assert.strictEqual(prs[0].number, 42);
+        assert.strictEqual(prs[0].checks_status, 'success');
+        assert.strictEqual(prs[0].mergeable_state, 'clean');
+        assert.strictEqual(prs[0].has_merge_conflicts, false);
+        assert.strictEqual(prs[0].comments.length, 1); // bot comment filtered out
+        assert.strictEqual(prs[0].comments[0].user.login, 'bob');
+        assert.strictEqual(prs[0].commits?.length, 1);
+
+        // Second non-forced call should hit warm cache with 0 network calls
+        const cachedPrs = await getRepoPullRequests('org/repo', 'test-token', false);
+        assert.strictEqual(fetchCalls, 1);
+        assert.strictEqual(cachedPrs.length, 1);
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+    });
+
+    it('caches fetchAuthenticatedUser in memory and clears on clearGitHubCache', async () => {
+      const originalFetch = globalThis.fetch;
+      let userFetchCount = 0;
+
+      globalThis.fetch = (async () => {
+        userFetchCount++;
+        return new Response(JSON.stringify({ login: 'octocat' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      try {
+        const first = await fetchAuthenticatedUser('token-123');
+        const second = await fetchAuthenticatedUser('token-123');
+        assert.strictEqual(first, 'octocat');
+        assert.strictEqual(second, 'octocat');
+        assert.strictEqual(userFetchCount, 1);
+
+        clearGitHubCache();
+        const third = await fetchAuthenticatedUser('token-123');
+        assert.strictEqual(third, 'octocat');
+        assert.strictEqual(userFetchCount, 2);
       } finally {
         globalThis.fetch = originalFetch;
       }

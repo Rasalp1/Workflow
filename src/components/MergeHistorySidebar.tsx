@@ -13,6 +13,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { HistoryBranch, HistoryColumn, MergeHistoryEntry } from '@/types';
+import { getSizedAvatarUrl } from '@/lib/avatar';
 
 interface MergeHistorySidebarProps {
   monitoredRepos: string[];
@@ -165,7 +166,7 @@ export const MergeHistorySidebar: React.FC<MergeHistorySidebarProps> = ({
               >
                 {entry.user?.avatar_url ? (
                   /* eslint-disable-next-line @next/next/no-img-element */
-                  <img src={entry.user.avatar_url} alt="" className="merge-history-entry-author-avatar" />
+                  <img src={getSizedAvatarUrl(entry.user.avatar_url, 40)} alt="" width={16} height={16} loading="lazy" decoding="async" className="merge-history-entry-author-avatar" />
                 ) : (
                   <span className="merge-history-entry-author-fallback" aria-hidden="true" />
                 )}
@@ -182,7 +183,7 @@ export const MergeHistorySidebar: React.FC<MergeHistorySidebarProps> = ({
                 >
                   {entry.merged_by?.avatar_url ? (
                     /* eslint-disable-next-line @next/next/no-img-element */
-                    <img src={entry.merged_by.avatar_url} alt="" className="merge-history-entry-author-avatar" />
+                    <img src={getSizedAvatarUrl(entry.merged_by.avatar_url, 40)} alt="" width={16} height={16} loading="lazy" decoding="async" className="merge-history-entry-author-avatar" />
                   ) : (
                     <span className="merge-history-merger-icon" aria-hidden="true">
                       <GitMerge size={9} />
@@ -202,7 +203,7 @@ export const MergeHistorySidebar: React.FC<MergeHistorySidebarProps> = ({
                 >
                   {entry.closed_by?.avatar_url ? (
                     /* eslint-disable-next-line @next/next/no-img-element */
-                    <img src={entry.closed_by.avatar_url} alt="" className="merge-history-entry-author-avatar" />
+                    <img src={getSizedAvatarUrl(entry.closed_by.avatar_url, 40)} alt="" width={16} height={16} loading="lazy" decoding="async" className="merge-history-entry-author-avatar" />
                   ) : (
                     <span className="merge-history-closer-icon" aria-hidden="true">
                       <GitPullRequestClosed size={9} />
