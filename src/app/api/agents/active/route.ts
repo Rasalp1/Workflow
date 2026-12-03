@@ -13,9 +13,7 @@ export const dynamic = 'force-dynamic';
 export const revalidate = 0;
 
 /**
- * Shared active-agent session state. Both the dashboard and the macOS menu bar
- * app read and write this so an agent launched from either surface shows up in
- * the other one.
+ * Server-side active-agent session state shared across dashboard tabs/reloads.
  */
 export async function GET() {
   try {
@@ -35,7 +33,7 @@ export async function POST(request: Request) {
   try {
     validateOrigin(request);
     const body = await request.json();
-    const { action, cardId, repoFullName, prNumber, agent, branch, source } = body ?? {};
+    const { action, cardId, repoFullName, prNumber, agent, branch } = body ?? {};
 
     if (action === 'clearAll') {
       const activeAgents = await clearAllActiveAgents();
@@ -64,7 +62,7 @@ export async function POST(request: Request) {
       const activeAgents = await setActiveAgent(resolvedCardId, {
         agent: (agent || 'codex') as AgentType,
         branch,
-        source: source === 'menubar' ? 'menubar' : 'web',
+        source: 'web',
       });
       return NextResponse.json({ success: true, activeAgents });
     }

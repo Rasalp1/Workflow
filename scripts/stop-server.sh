@@ -22,7 +22,3 @@ else
     echo "No server running on port 3000."
 fi
 
-# Stop workflow-menubar if running
-pkill -f "workflow-menubar" 2>/dev/null || true
-rm -f "$PROJECT_DIR/.workflow-data/menubar.pid" 2>/dev/null || true
-

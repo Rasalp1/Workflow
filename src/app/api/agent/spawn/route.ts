@@ -68,8 +68,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: result.message }, { status: 500 });
     }
 
-    // Record the session server-side so the dashboard and the menu bar app both
-    // show the "agent working" badge, regardless of which one launched it.
+    // Record the session server-side so the dashboard shows the "agent working" badge.
     const sessionCardId =
       cardId ||
       (repoFullName && (prNumber ?? prNumber === 0) ? buildAgentCardId(repoFullName, prNumber) : undefined);
@@ -79,7 +78,7 @@ export async function POST(request: Request) {
       activeAgents = await setActiveAgent(sessionCardId, {
         agent: targetAgent,
         branch: branchName,
-        source: body.source === 'menubar' ? 'menubar' : 'web',
+        source: 'web',
       });
     }
 

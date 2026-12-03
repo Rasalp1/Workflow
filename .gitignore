@@ -44,7 +44,6 @@ next-env.d.ts
 
 # local runtime data
 /.workflow-data
-/scripts/workflow-menubar
 
 
 

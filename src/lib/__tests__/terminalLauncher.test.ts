@@ -1,12 +1,18 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { readFile, unlink } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 import {
   ARLANDA_APP_PATH,
+  ARLANDA_FALLBACK_APP_PATH,
+  closeAllWorktreesInTerminal,
   openTerminalInAntigravity,
   openTerminalInArlanda,
+  resolveArlandaAppPath,
   spawnWorktreeInAntigravity,
   spawnAgentInTerminal,
   type ArlandaIPCRequest,
@@ -311,6 +317,7 @@ describe('Arlanda terminal launcher', () => {
         launchArlandaApp: async (appPath) => {
           launchedApps.push(appPath);
         },
+        pathExists: (path) => path === ARLANDA_APP_PATH,
         sleep: async () => {},
       }
     );
@@ -319,6 +326,100 @@ describe('Arlanda terminal launcher', () => {
     assert.deepEqual(launchedApps, [ARLANDA_APP_PATH]);
     assert.equal(spawnAttempts, 3);
     assert.equal(requests[requests.length - 1]?.command, 'focus');
+  });
+
+  it('resolves /Applications/Arlanda.app first and falls back to dist/Arlanda.app', () => {
+    const originalEnv = process.env.ARLANDA_APP_PATH;
+    delete process.env.ARLANDA_APP_PATH;
+    try {
+      assert.equal(
+        resolveArlandaAppPath({
+          pathExists: (path) => path === ARLANDA_APP_PATH || path === ARLANDA_FALLBACK_APP_PATH,
+        }),
+        ARLANDA_APP_PATH,
+      );
+
+      assert.equal(
+        resolveArlandaAppPath({
+          pathExists: (path) => path === ARLANDA_FALLBACK_APP_PATH,
+        }),
+        ARLANDA_FALLBACK_APP_PATH,
+      );
+
+      assert.equal(
+        resolveArlandaAppPath({
+          pathExists: () => false,
+        }),
+        ARLANDA_APP_PATH,
+      );
+
+      process.env.ARLANDA_APP_PATH = '/custom/Arlanda.app';
+      assert.equal(
+        resolveArlandaAppPath({
+          pathExists: () => true,
+        }),
+        '/custom/Arlanda.app',
+      );
+
+      assert.equal(
+        resolveArlandaAppPath({
+          arlandaAppPath: '/override/Arlanda.app',
+          pathExists: () => true,
+        }),
+        '/override/Arlanda.app',
+      );
+    } finally {
+      if (originalEnv === undefined) {
+        delete process.env.ARLANDA_APP_PATH;
+      } else {
+        process.env.ARLANDA_APP_PATH = originalEnv;
+      }
+    }
+  });
+
+  it('falls back to dist/Arlanda.app when /Applications/Arlanda.app does not exist', async () => {
+    const originalEnv = process.env.ARLANDA_APP_PATH;
+    delete process.env.ARLANDA_APP_PATH;
+    const launchedApps: string[] = [];
+    let spawnAttempts = 0;
+
+    try {
+      const result = await openTerminalInArlanda(
+        {
+          cleanRepoPath: '/Users/test/Projects/any-codebase',
+          targetDir: '/Users/test/Projects/any-codebase',
+          cliCommand: 'claude',
+        },
+        {
+          sendArlandaIPC: async (req) => {
+            if (req.command === 'spawn') {
+              spawnAttempts++;
+              if (spawnAttempts === 1) {
+                const err = new Error('connect ENOENT /tmp/arlanda-501.sock') as Error & { code?: string };
+                err.code = 'ENOENT';
+                throw err;
+              }
+              return { ok: true, id: 'term-fallback' };
+            }
+            return { ok: true, id: req.id };
+          },
+          launchArlandaApp: async (appPath) => {
+            launchedApps.push(appPath);
+          },
+          pathExists: (path) => path === ARLANDA_FALLBACK_APP_PATH,
+          sleep: async () => {},
+        }
+      );
+
+      assert.equal(result.id, 'term-fallback');
+      assert.deepEqual(launchedApps, [ARLANDA_FALLBACK_APP_PATH]);
+    } finally {
+      if (originalEnv === undefined) {
+        delete process.env.ARLANDA_APP_PATH;
+      } else {
+        process.env.ARLANDA_APP_PATH = originalEnv;
+      }
+    }
   });
 
   it('spawnAgentInTerminal routes to Arlanda when terminalTarget is arlanda', async () => {
@@ -349,6 +450,130 @@ describe('Arlanda terminal launcher', () => {
     assert.equal(requests[0]?.command, 'spawn');
     assert.equal(requests[0]?.cwd, process.cwd());
     assert.ok(requests[0]?.cmd?.startsWith('bash "'));
+  });
+});
+
+describe('closeAllWorktreesInTerminal', () => {
+  async function initTempGitRepo(repoDir: string) {
+    await mkdir(repoDir, { recursive: true });
+    await execFileAsync('git', ['-C', repoDir, 'init', '-b', 'main']);
+    await execFileAsync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
+    await execFileAsync('git', ['-C', repoDir, 'config', 'user.name', 'Test User']);
+    await writeFile(join(repoDir, 'README.md'), '# temp repo\n', 'utf8');
+    await execFileAsync('git', ['-C', repoDir, 'add', '.']);
+    await execFileAsync('git', ['-C', repoDir, 'commit', '-m', 'init']);
+  }
+
+  it('removes locked and dirty worktrees via rename-aside without launching a terminal', async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), 'workflow-wt-test-'));
+    const scheduledDeletes: string[] = [];
+    let terminalLaunched = false;
+
+    try {
+      const repoDir = join(sandbox, 'repo-a');
+      await initTempGitRepo(repoDir);
+
+      const wt1 = join(sandbox, 'worktrees', 'feat-one');
+      const wt2 = join(sandbox, 'worktrees', 'feat-locked');
+      await mkdir(join(sandbox, 'worktrees'), { recursive: true });
+      await execFileAsync('git', ['-C', repoDir, 'worktree', 'add', '-b', 'feat-one', wt1]);
+      await execFileAsync('git', ['-C', repoDir, 'worktree', 'add', '-b', 'feat-locked', wt2]);
+      // Make wt1 dirty and lock wt2
+      await writeFile(join(wt1, 'uncommitted.txt'), 'dirty\n', 'utf8');
+      await execFileAsync('git', ['-C', repoDir, 'worktree', 'lock', wt2]);
+
+      const result = await closeAllWorktreesInTerminal(
+        { repoPaths: [repoDir] },
+        {
+          runCommand: async () => {
+            terminalLaunched = true;
+          },
+          sendArlandaIPC: async () => {
+            terminalLaunched = true;
+            return { ok: true };
+          },
+          scheduleBackgroundDelete: (paths) => {
+            scheduledDeletes.push(...paths);
+          },
+        }
+      );
+
+      assert.equal(result.success, true);
+      assert.equal(result.removedCount, 2);
+      assert.deepEqual(result.failed, []);
+      assert.equal(terminalLaunched, false, 'Should not block or launch a terminal just to echo');
+      assert.equal(existsSync(wt1), false);
+      assert.equal(existsSync(wt2), false);
+      assert.equal(scheduledDeletes.length, 2);
+
+      const { stdout: listOut } = await execFileAsync('git', ['-C', repoDir, 'worktree', 'list', '--porcelain']);
+      const remaining = listOut.split('\n').filter((line) => line.startsWith('worktree '));
+      assert.equal(remaining.length, 1, 'Only main worktree should remain registered');
+    } finally {
+      for (const p of scheduledDeletes) {
+        await rm(p, { recursive: true, force: true }).catch(() => {});
+      }
+      await rm(sandbox, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('cleans orphaned worktree folders for configured repos while preserving other repos', async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), 'workflow-wt-orphan-'));
+    const scheduledDeletes: string[] = [];
+
+    try {
+      const configuredRepo = join(sandbox, 'repo-configured');
+      const otherRepo = join(sandbox, 'repo-other');
+      await initTempGitRepo(configuredRepo);
+      await initTempGitRepo(otherRepo);
+
+      const worktreesDir = join(sandbox, 'worktrees');
+      await mkdir(worktreesDir, { recursive: true });
+
+      // Simulate an orphaned worktree folder for configuredRepo (git metadata removed, folder left behind)
+      const orphanDir = join(worktreesDir, 'stale-orphan');
+      await mkdir(orphanDir, { recursive: true });
+      await writeFile(
+        join(orphanDir, '.git'),
+        `gitdir: ${join(configuredRepo, '.git', 'worktrees', 'stale-orphan')}\n`,
+        'utf8'
+      );
+
+      // Real worktree for an unconfigured repo in the same parent worktrees/ dir
+      const otherWt = join(worktreesDir, 'other-branch');
+      await execFileAsync('git', ['-C', otherRepo, 'worktree', 'add', '-b', 'other-branch', otherWt]);
+
+      const result = await closeAllWorktreesInTerminal(
+        { repoPaths: [configuredRepo] },
+        {
+          scheduleBackgroundDelete: (paths) => {
+            scheduledDeletes.push(...paths);
+          },
+        }
+      );
+
+      assert.equal(result.success, true);
+      assert.equal(result.removedCount, 1);
+      assert.equal(existsSync(orphanDir), false, 'Orphan belonging to configured repo should be removed');
+      assert.equal(existsSync(otherWt), true, 'Worktree belonging to unconfigured repo must be preserved');
+    } finally {
+      for (const p of scheduledDeletes) {
+        await rm(p, { recursive: true, force: true }).catch(() => {});
+      }
+      await rm(sandbox, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('reports failures instead of silently succeeding when a repo is not a git repository', async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), 'workflow-wt-notgit-'));
+    try {
+      const result = await closeAllWorktreesInTerminal({ repoPaths: [sandbox] });
+      assert.equal(result.success, false);
+      assert.equal(result.failed.length, 1);
+      assert.ok(result.message.includes('Failed to list worktrees'));
+    } finally {
+      await rm(sandbox, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });
 

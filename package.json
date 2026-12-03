@@ -12,7 +12,6 @@
     "lint": "eslint",
     "test": "node --test --experimental-strip-types src/lib/__tests__/*.test.ts",
     "test:e2e": "playwright test",
-    "build:menubar": "bash scripts/build-menubar.sh",
     "build:icons": "swift scripts/make_transparent_icon.swift"
   },
   "dependencies": {

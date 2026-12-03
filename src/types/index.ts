@@ -7,7 +7,7 @@ export interface ActiveAgentInfo {
   /** Branch the agent session was launched against, when known. */
   branch?: string;
   /** Which surface launched the session. */
-  source?: 'web' | 'menubar';
+  source?: 'web';
 }
 
 export interface PRUser {

@@ -66,7 +66,7 @@ export function releaseSlot(): void {
 
 // In-memory short TTL cache for full repo PR responses to coalesce rapid/concurrent polls
 const repoPrsCache = new Map<string, { prs: PullRequest[]; timestamp: number }>();
-const REPO_CACHE_TTL_MS = 15000; // 15 seconds (reuses warm menu-bar/dashboard fetches; bypassed on force=true)
+const REPO_CACHE_TTL_MS = 15000; // 15 seconds (reuses warm dashboard fetches; bypassed on force=true)
 
 // In-memory cache for authenticated GitHub user login per token (avoids GET /user on every poll)
 const authenticatedUserCache = new Map<string, { login: string | null; timestamp: number }>();

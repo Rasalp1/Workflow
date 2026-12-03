@@ -2,7 +2,16 @@ import { NextResponse } from 'next/server';
 import { closeAllWorktreesInTerminal } from '@/lib/terminalLauncher';
 import { loadConfig } from '@/lib/storage';
 import { validateOrigin } from '@/lib/security';
-import { existsSync } from 'fs';
+import { existsSync, statSync } from 'fs';
+
+function isExistingDirectory(p: string | undefined): p is string {
+  if (!p || typeof p !== 'string') return false;
+  try {
+    return existsSync(p) && statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 export async function POST(request: Request) {
   try {
@@ -14,7 +23,7 @@ export async function POST(request: Request) {
     const pathSet = new Set<string>();
 
     Object.values(repoPathsMap).forEach((p) => {
-      if (p && typeof p === 'string' && existsSync(p)) {
+      if (isExistingDirectory(p)) {
         pathSet.add(p);
       }
     });
@@ -23,7 +32,7 @@ export async function POST(request: Request) {
     Object.keys(process.env).forEach((envKey) => {
       if (envKey.startsWith('REPO_PATH_')) {
         const p = process.env[envKey];
-        if (p && existsSync(p)) {
+        if (isExistingDirectory(p)) {
           pathSet.add(p);
         }
       }
@@ -38,25 +47,30 @@ export async function POST(request: Request) {
       );
     }
 
-    const targetPath = allRepoPaths[0];
-
     const result = await closeAllWorktreesInTerminal({
-      targetRepoPath: targetPath,
       repoPaths: allRepoPaths,
       terminalTarget: config.terminalTarget,
     });
 
     if (!result.success) {
-      return NextResponse.json({ error: result.message }, { status: 500 });
+      return NextResponse.json(
+        {
+          error: result.message,
+          removedCount: result.removedCount,
+          failed: result.failed,
+        },
+        { status: 500 }
+      );
     }
 
     return NextResponse.json({
       success: true,
       message: result.message,
+      removedCount: result.removedCount,
     });
   } catch (error: unknown) {
     console.error('API /api/terminal/close-worktrees Error:', error);
-    const msg = error instanceof Error ? error.message : 'Failed to close worktrees in terminal';
+    const msg = error instanceof Error ? error.message : 'Failed to close worktrees';
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

@@ -20,8 +20,8 @@ const RECONCILE_GRACE_MS = 5 * 60 * 1000;
 export type ActiveAgentMap = Record<string, ActiveAgentInfo>;
 
 /**
- * Serializes all mutations so concurrent writers (browser + menu bar app both
- * call these routes) can never interleave a read-modify-write cycle.
+ * Serializes all mutations so concurrent requests can never interleave
+ * a read-modify-write cycle.
  */
 let writeQueue: Promise<unknown> = Promise.resolve();
 
@@ -31,7 +31,7 @@ function enqueue<T>(operation: () => Promise<T>): Promise<T> {
   return next;
 }
 
-/** Canonical card identifier shared by the dashboard, the API and the menu bar app. */
+/** Canonical card identifier shared by the dashboard and the API. */
 export function buildAgentCardId(repoFullName: string, prNumber: number | string): string {
   return `pr-card-${repoFullName}-${prNumber}`;
 }

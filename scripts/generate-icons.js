@@ -169,34 +169,6 @@ const getStopHtml = (size) => `<!DOCTYPE html>
 </body>
 </html>`;
 
-// Menubar Template Icon HTML
-const getMenubarHtml = (size) => `<!DOCTYPE html>
-<html>
-<head>
-<style>
-  * { margin: 0; padding: 0; box-sizing: border-box; }
-  body {
-    width: ${size}px;
-    height: ${size}px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: transparent;
-    overflow: hidden;
-  }
-</style>
-</head>
-<body>
-<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none">
-  <path d="M0 0h24v24H0z" fill="none" />
-  <g fill="none" stroke="#000000" stroke-width="1.65">
-    <path d="M3 4c0-1.655.345-2 2-2h4c1.655 0 2 .345 2 2s-.345 2-2 2H5c-1.655 0-2-.345-2-2Zm10 9c0-1.655.345-2 2-2h4c1.655 0 2 .345 2 2s-.345 2-2 2h-4c-1.655 0-2-.345-2-2Zm-9 7c0-1.655.345-2 2-2h4c1.655 0 2 .345 2 2s-.345 2-2 2H6c-1.655 0-2-.345-2-2Z" />
-    <path stroke-linecap="round" stroke-linejoin="round" d="M17 11c0-.465 0-.697-.038-.89a2 2 0 0 0-1.572-1.572c-.193-.038-.425-.038-.89-.038h-5c-.465 0-.697 0-.89-.038A2 2 0 0 1 7.038 6.89C7 6.697 7 6.465 7 6m10 9v1c0 1.886 0 2.828-.586 3.414S14.886 20 13 20h-1" />
-  </g>
-</svg>
-</body>
-</html>`;
-
 async function buildAssetsAndIcns(page, getHtmlFunc, outBaseName) {
   const xcassetsDir = path.join('/tmp', `${outBaseName}.xcassets`);
   fs.mkdirSync(xcassetsDir, { recursive: true });
@@ -298,16 +270,7 @@ async function run() {
   fs.writeFileSync(path.join(projectRoot, 'src', 'app', 'favicon.ico'), icoFileBuffer);
   fs.writeFileSync(path.join(projectRoot, 'public', 'favicon.ico'), icoFileBuffer);
 
-  // 4. Generate menubar template icons (18x18 and 36x36 @2x)
-  await page.setViewportSize({ width: 18, height: 18 });
-  await page.setContent(getMenubarHtml(18));
-  fs.writeFileSync(path.join(projectRoot, 'public', 'menubar-icon.png'), await page.screenshot({ omitBackground: true }));
-
-  await page.setViewportSize({ width: 36, height: 36 });
-  await page.setContent(getMenubarHtml(36));
-  fs.writeFileSync(path.join(projectRoot, 'public', 'menubar-icon@2x.png'), await page.screenshot({ omitBackground: true }));
-
-  // 5. Build native macOS icon bundles. The transparent ICNS is canonical;
+  // 4. Build native macOS icon bundles. The transparent ICNS is canonical;
   // make_transparent_icon.swift removes Assets.car so macOS cannot substitute a
   // catalog-rendered squircle for the source artwork.
   console.log('Compiling native macOS icon bundles via actool & iconutil...');

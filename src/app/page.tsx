@@ -248,7 +248,7 @@ export default function Dashboard() {
 
   useEffect(() => {
     // Run config/rules and initial PR load in parallel instead of a sequential waterfall.
-    // Use force=false on mount so warm server caches (e.g. from the menu bar poller) return immediately.
+    // Use force=false on mount so warm server caches return immediately.
     const init = async () => {
       await Promise.all([fetchConfigAndRules(), fetchPRs(false)]);
     };
@@ -752,15 +752,13 @@ export default function Dashboard() {
         throw new Error(data.error || 'Failed to close worktrees');
       }
       setIsCloseWorktreesModalOpen(false);
-      const terminalAppLabel =
-        configRef.current?.terminalTarget === 'arlanda' ? 'Arlanda' : 'Antigravity IDE';
       setActionBanner({
         type: 'success',
-        message: `Opened ${terminalAppLabel} terminal and executed commands to close all worktrees!`,
+        message: data.message || 'All linked worktrees removed.',
       });
       setTimeout(() => setActionBanner(null), 6000);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to close worktrees in terminal';
+      const msg = err instanceof Error ? err.message : 'Failed to close worktrees';
       setCloseWorktreesError(msg);
     } finally {
       setIsClosingWorktrees(false);

@@ -1,17 +1,19 @@
-import { exec, execFile } from 'child_process';
+import { exec, execFile, spawn } from 'child_process';
 import { createConnection } from 'net';
 import { promisify } from 'util';
-import { writeFile, unlink, rm } from 'fs/promises';
-import { existsSync } from 'fs';
+import { writeFile, unlink, rm, rename, readdir, readFile } from 'fs/promises';
+import { existsSync, realpathSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { dirname, join, resolve } from 'path';
 import type { AgentType, TerminalTarget } from '../types/index.ts';
 import { escapeAppleScriptString, sanitizeBranchName, validateLocalPath } from './security.ts';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
-export const ARLANDA_APP_PATH = '/Users/rasmusalpsten/Drive C/Projects/Arlanda/dist/Arlanda.app';
+export const ARLANDA_APP_PATH = '/Applications/Arlanda.app';
+export const ARLANDA_FALLBACK_APP_PATH = '/Users/rasmusalpsten/Drive C/Projects/Arlanda/dist/Arlanda.app';
+export const ARLANDA_APP_PATHS = [ARLANDA_APP_PATH, ARLANDA_FALLBACK_APP_PATH] as const;
 
 type CommandRunner = (command: string) => Promise<unknown>;
 
@@ -34,7 +36,9 @@ export interface TerminalLauncherDependencies {
   sendArlandaIPC?: (request: ArlandaIPCRequest) => Promise<ArlandaIPCResponse>;
   launchArlandaApp?: (appPath: string) => Promise<unknown>;
   arlandaAppPath?: string;
+  pathExists?: (path: string) => boolean;
   sleep?: (ms: number) => Promise<void>;
+  scheduleBackgroundDelete?: (paths: string[]) => void;
 }
 
 export interface SpawnAgentOptions {
@@ -314,6 +318,22 @@ function isArlandaConnectionError(error: unknown): boolean {
   return msg.includes('enoent') || msg.includes('econnrefused') || msg.includes('could not connect');
 }
 
+export function resolveArlandaAppPath(
+  dependencies: Pick<TerminalLauncherDependencies, 'arlandaAppPath' | 'pathExists'> = {}
+): string {
+  const explicitPath = dependencies.arlandaAppPath?.trim() || process.env.ARLANDA_APP_PATH?.trim();
+  if (explicitPath) return explicitPath;
+
+  const pathExists = dependencies.pathExists ?? existsSync;
+  for (const candidate of ARLANDA_APP_PATHS) {
+    if (pathExists(candidate)) {
+      return candidate;
+    }
+  }
+
+  return ARLANDA_APP_PATH;
+}
+
 /**
  * Opens a new terminal tile in Arlanda.app and executes the optional command.
  * Launches Arlanda.app automatically if it is not currently running.
@@ -330,7 +350,12 @@ export async function openTerminalInArlanda({
   title?: string;
 }, dependencies: TerminalLauncherDependencies = {}): Promise<{ id?: string }> {
   const repoName = cleanRepoPath.split('/').pop() || 'Terminal';
-  const arlandaAppPath = dependencies.arlandaAppPath || process.env.ARLANDA_APP_PATH || ARLANDA_APP_PATH;
+  const pathExists = dependencies.pathExists ?? existsSync;
+  const explicitAppPath = dependencies.arlandaAppPath?.trim() || process.env.ARLANDA_APP_PATH?.trim();
+  const arlandaAppPath = resolveArlandaAppPath({
+    arlandaAppPath: dependencies.arlandaAppPath,
+    pathExists,
+  });
   const sendIPC = dependencies.sendArlandaIPC || ((req: ArlandaIPCRequest) => sendArlandaIPCRequest(req));
   const launchApp = dependencies.launchArlandaApp || ((appPath: string) => execFileAsync('open', [appPath]));
   const sleep = dependencies.sleep || ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -350,8 +375,13 @@ export async function openTerminalInArlanda({
       throw err;
     }
 
-    if (!dependencies.launchArlandaApp && !existsSync(arlandaAppPath)) {
-      throw new Error(`Arlanda app not found at "${arlandaAppPath}".`);
+    if (!dependencies.launchArlandaApp && !pathExists(arlandaAppPath)) {
+      if (explicitAppPath) {
+        throw new Error(`Arlanda app not found at "${arlandaAppPath}".`);
+      }
+      throw new Error(
+        `Arlanda app not found at "${ARLANDA_APP_PATH}" or "${ARLANDA_FALLBACK_APP_PATH}".`
+      );
     }
 
     await launchApp(arlandaAppPath);
@@ -601,90 +631,306 @@ export async function spawnWorktreeInAntigravity(
 }
 
 export interface CloseAllWorktreesOptions {
-  targetRepoPath: string;
+  targetRepoPath?: string;
   repoPaths: string[];
   terminalTarget?: TerminalTarget;
 }
 
+export interface CloseWorktreesResult {
+  success: boolean;
+  message: string;
+  removedCount: number;
+  failed: Array<{ path: string; error: string }>;
+}
+
+interface ParsedWorktreeEntry {
+  path: string;
+  locked: boolean;
+}
+
+function parseWorktreeListPorcelain(output: string): ParsedWorktreeEntry[] {
+  const entries: ParsedWorktreeEntry[] = [];
+  let current: ParsedWorktreeEntry | null = null;
+
+  for (const rawLine of output.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) {
+      if (current) {
+        entries.push(current);
+        current = null;
+      }
+      continue;
+    }
+    if (line.startsWith('worktree ')) {
+      if (current) entries.push(current);
+      current = { path: line.substring(9).trim(), locked: false };
+    } else if (current && (line === 'locked' || line.startsWith('locked '))) {
+      current.locked = true;
+    }
+  }
+  if (current) {
+    entries.push(current);
+  }
+  return entries;
+}
+
+function safeRealpath(p: string): string {
+  const abs = resolve(p);
+  try {
+    return realpathSync(abs);
+  } catch {
+    // Walk up to the nearest existing ancestor so symlinks like /var -> /private/var
+    // still resolve consistently even when the leaf path has been pruned/deleted.
+    const trailing: string[] = [];
+    let current = abs;
+    while (true) {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      trailing.unshift(current.slice(parent.length + (parent.endsWith('/') ? 0 : 1)));
+      current = parent;
+      if (existsSync(current)) {
+        try {
+          return join(realpathSync(current), ...trailing);
+        } catch {
+          return abs;
+        }
+      }
+    }
+  }
+}
+
+async function moveAsideForBackgroundDelete(dirPath: string): Promise<string> {
+  const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const tmpTrash = join(tmpdir(), `workflow-wt-trash-${suffix}`);
+  try {
+    await rename(dirPath, tmpTrash);
+    return tmpTrash;
+  } catch (err: unknown) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'EXDEV') {
+      const siblingTrash = join(dirname(dirPath), `.workflow-wt-trash-${suffix}`);
+      await rename(dirPath, siblingTrash);
+      return siblingTrash;
+    }
+    throw err;
+  }
+}
+
+function defaultScheduleBackgroundDelete(paths: string[]): void {
+  if (paths.length === 0) return;
+  try {
+    const child = spawn('rm', ['-rf', '--', ...paths], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+  } catch {
+    for (const p of paths) {
+      void rm(p, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+async function removeWorktreeDirectory(
+  wtPath: string,
+  repoPath: string | null,
+  trashPaths: string[]
+): Promise<void> {
+  if (!existsSync(wtPath)) return;
+
+  try {
+    const movedTo = await moveAsideForBackgroundDelete(wtPath);
+    trashPaths.push(movedTo);
+    return;
+  } catch {
+    // Fall back to direct removal if atomic rename fails (e.g. permissions)
+  }
+
+  if (repoPath) {
+    try {
+      await execFileAsync('git', ['-C', repoPath, 'worktree', 'remove', '--force', '--force', wtPath]);
+    } catch {
+      // Fall through to fs.rm fallback
+    }
+  }
+
+  if (existsSync(wtPath)) {
+    await rm(wtPath, { recursive: true, force: true });
+  }
+
+  if (existsSync(wtPath)) {
+    throw new Error(`Directory still exists after removal: ${wtPath}`);
+  }
+}
+
 /**
- * Removes all worktrees existing in the specified repos and opens a summary notice
- * in the configured terminal app (Antigravity IDE or Arlanda).
+ * Removes all linked worktrees across the specified repos.
+ * Moves worktree directories aside via O(1) rename and deletes them in the background
+ * so the request completes in milliseconds instead of blocking on recursive unlinks.
  */
 export async function closeAllWorktreesInTerminal(
   {
-    targetRepoPath,
     repoPaths,
-    terminalTarget = 'antigravity',
   }: CloseAllWorktreesOptions,
   dependencies: TerminalLauncherDependencies = {}
-): Promise<{ success: boolean; message: string }> {
+): Promise<CloseWorktreesResult> {
   try {
-    validateLocalPath(targetRepoPath);
-    repoPaths.forEach((p) => validateLocalPath(p));
+    const failed: Array<{ path: string; error: string }> = [];
+    const validRepoSet = new Set<string>();
 
-    const cleanTarget = targetRepoPath.replace(/\/$/, '');
-    const cleanRepoPaths = Array.from(new Set(repoPaths.map((p) => p.replace(/\/$/, ''))));
-
-    let totalRemoved = 0;
-
-    for (const repo of cleanRepoPaths) {
+    for (const rawPath of repoPaths) {
+      const cleaned = typeof rawPath === 'string' ? rawPath.replace(/\/$/, '') : '';
       try {
-        const { stdout: listOut } = await execFileAsync('git', ['-C', repo, 'worktree', 'list', '--porcelain']).catch(() => ({ stdout: '' }));
-        const lines = listOut.split('\n');
-        const worktreePaths = lines
-          .filter((line) => line.startsWith('worktree '))
-          .map((line) => line.substring(9).trim());
-
-        // Index 0 is the main repo root, skip it
-        for (let i = 1; i < worktreePaths.length; i++) {
-          const wt = worktreePaths[i];
-          if (!wt) continue;
-          try {
-            await execFileAsync('git', ['-C', repo, 'worktree', 'remove', '--force', wt]);
-          } catch {
-            if (existsSync(wt)) {
-              await rm(wt, { recursive: true, force: true }).catch(() => {});
-            }
-          }
-          totalRemoved++;
-        }
-
-        await execFileAsync('git', ['-C', repo, 'worktree', 'prune']).catch(() => {});
-      } catch (repoErr) {
-        console.error(`Error removing worktrees for repo ${repo}:`, repoErr);
+        validateLocalPath(cleaned);
+        validRepoSet.add(cleaned);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        failed.push({ path: rawPath || '(empty)', error: msg });
       }
     }
 
-    const cliCommand = `echo "=== Worktree Cleanup Complete: ${totalRemoved} worktree(s) removed across ${cleanRepoPaths.length} repo(s) ==="`;
+    const cleanRepoPaths = Array.from(validRepoSet);
+    if (cleanRepoPaths.length === 0) {
+      return {
+        success: false,
+        message:
+          failed.length > 0
+            ? `No valid repository paths found: ${failed.map((f) => f.error).join('; ')}`
+            : 'No local repository paths configured or found on disk.',
+        removedCount: 0,
+        failed,
+      };
+    }
 
-    try {
-      if (terminalTarget === 'arlanda') {
-        await openTerminalInArlanda(
-          {
-            cleanRepoPath: cleanTarget,
-            targetDir: cleanTarget,
-            cliCommand,
-            title: 'Worktree Cleanup',
-          },
-          dependencies
+    const trashPaths: string[] = [];
+    const removedRealPaths = new Set<string>();
+    let totalRemoved = 0;
+
+    // 1. Remove all registered linked worktrees in parallel across repos
+    await Promise.all(
+      cleanRepoPaths.map(async (repo) => {
+        let listOut: string;
+        try {
+          const res = await execFileAsync('git', ['-C', repo, 'worktree', 'list', '--porcelain']);
+          listOut = res.stdout;
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          failed.push({ path: repo, error: `Failed to list worktrees: ${msg}` });
+          return;
+        }
+
+        const entries = parseWorktreeListPorcelain(listOut);
+        // Index 0 is the main repo root; skip it
+        const linkedWorktrees = entries.slice(1).filter((entry) => Boolean(entry.path));
+
+        await Promise.all(
+          linkedWorktrees.map(async (entry) => {
+            try {
+              if (entry.locked) {
+                await execFileAsync('git', ['-C', repo, 'worktree', 'unlock', entry.path]).catch(() => {});
+              }
+              const realWt = safeRealpath(entry.path);
+              await removeWorktreeDirectory(entry.path, repo, trashPaths);
+              removedRealPaths.add(realWt);
+              totalRemoved++;
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : String(err);
+              failed.push({ path: entry.path, error: msg });
+            }
+          })
         );
-      } else {
-        await openTerminalInAntigravity(
-          {
-            cleanRepoPath: cleanTarget,
-            targetDir: cleanTarget,
-            cliCommand,
-          },
-          dependencies
+
+        try {
+          await execFileAsync('git', ['-C', repo, 'worktree', 'prune', '--expire', 'now']);
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          failed.push({ path: repo, error: `Failed to prune worktree metadata: ${msg}` });
+        }
+      })
+    );
+
+    // 2. Clean up orphaned worktree folders in <parentDir>/worktrees/ that belong to configured repos
+    const repoGitWorktreePrefixes = cleanRepoPaths.map((repo) => `${safeRealpath(repo)}/.git/worktrees/`);
+    const worktreesDirs = Array.from(new Set(cleanRepoPaths.map((repo) => join(dirname(repo), 'worktrees'))));
+
+    await Promise.all(
+      worktreesDirs.map(async (wtDir) => {
+        if (!existsSync(wtDir)) return;
+        let dirEntries;
+        try {
+          dirEntries = await readdir(wtDir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+
+        await Promise.all(
+          dirEntries.map(async (dirent) => {
+            if (!dirent.isDirectory() || dirent.name.startsWith('.workflow-wt-trash-')) return;
+            const candidatePath = join(wtDir, dirent.name);
+            const realCandidate = safeRealpath(candidatePath);
+            if (removedRealPaths.has(realCandidate)) return;
+
+            const dotGitPath = join(candidatePath, '.git');
+            let gitFileContent: string;
+            try {
+              gitFileContent = await readFile(dotGitPath, 'utf8');
+            } catch {
+              return;
+            }
+
+            const match = gitFileContent.match(/^gitdir:\s*(.+)$/m);
+            if (!match?.[1]) return;
+
+            const resolvedGitDir = safeRealpath(resolve(candidatePath, match[1].trim()));
+            const belongsToConfiguredRepo = repoGitWorktreePrefixes.some((prefix) =>
+              resolvedGitDir.startsWith(prefix)
+            );
+            if (!belongsToConfiguredRepo) return;
+
+            try {
+              await removeWorktreeDirectory(candidatePath, null, trashPaths);
+              removedRealPaths.add(realCandidate);
+              totalRemoved++;
+            } catch (err: unknown) {
+              const msg = err instanceof Error ? err.message : String(err);
+              failed.push({ path: candidatePath, error: msg });
+            }
+          })
         );
-      }
-    } catch (termErr) {
-      console.warn('Could not open notice in terminal:', termErr);
+      })
+    );
+
+    // 3. Delete moved-aside directories asynchronously in the background
+    const scheduleDelete = dependencies.scheduleBackgroundDelete ?? defaultScheduleBackgroundDelete;
+    if (trashPaths.length > 0) {
+      scheduleDelete(trashPaths);
+    }
+
+    if (failed.length > 0) {
+      const failureSummary = failed
+        .slice(0, 3)
+        .map((f) => `${f.path}: ${f.error}`)
+        .join('; ');
+      const extra = failed.length > 3 ? ` (+${failed.length - 3} more)` : '';
+      return {
+        success: false,
+        message:
+          totalRemoved > 0
+            ? `Removed ${totalRemoved} worktree(s), but ${failed.length} failed: ${failureSummary}${extra}`
+            : `Failed to remove worktrees (${failed.length} error(s)): ${failureSummary}${extra}`,
+        removedCount: totalRemoved,
+        failed,
+      };
     }
 
     return {
       success: true,
-      message: `Successfully closed and removed ${totalRemoved} worktree(s) across ${cleanRepoPaths.length} repo(s).`,
+      message:
+        totalRemoved === 0
+          ? `No linked worktrees found across ${cleanRepoPaths.length} repo(s).`
+          : `Removed ${totalRemoved} worktree(s) across ${cleanRepoPaths.length} repo(s).`,
+      removedCount: totalRemoved,
+      failed: [],
     };
   } catch (error: unknown) {
     console.error('Failed to close worktrees:', error);
@@ -692,6 +938,8 @@ export async function closeAllWorktreesInTerminal(
     return {
       success: false,
       message: `Failed to close worktrees: ${msg}`,
+      removedCount: 0,
+      failed: [{ path: '(all)', error: msg }],
     };
   }
 }

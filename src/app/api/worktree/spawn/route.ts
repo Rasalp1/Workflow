@@ -57,7 +57,7 @@ export async function POST(request: Request) {
       activeAgents = await setActiveAgent(sessionCardId, {
         agent: targetAgent,
         branch: branchName,
-        source: body.source === 'menubar' ? 'menubar' : 'web',
+        source: 'web',
       });
     }
 
